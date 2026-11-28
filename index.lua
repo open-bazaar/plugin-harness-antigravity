@@ -1113,7 +1113,7 @@ function AcpTurn:_runSettleLoop(gen)
   local function finishClassifiedError(classified)
     if classified.sessionBroken then
       self.session.broken = true
-      self.session:emitSessionExpired()
+      self.session:emitSessionExpired({ reason = "process_exited", preserveThread = true })
       self:finishFailed(classified.message, "execution", true)
     else
       self:finishFailed(classified.message, "execution", false)
@@ -1406,15 +1406,19 @@ function AcpSession:nextRequestId()
   return self.seq
 end
 
-function AcpSession:emitSessionExpired()
+function AcpSession:emitSessionExpired(metadata)
   if not self.started or self.expiredEmitted then
     return
   end
   self.expiredEmitted = true
-  self.emit({
+  local ev = {
     type = "session_expired",
     sessionId = self.localId,
-  })
+  }
+  if type(metadata) == "table" then
+    ev.metadata = metadata
+  end
+  self.emit(ev)
 end
 
 function AcpSession:stopWatcher()
@@ -1581,7 +1585,7 @@ function AcpSession:handleProtocolError(message)
 
   self:cancelAllPendingWaiters(message)
 
-  self:emitSessionExpired()
+  self:emitSessionExpired({ reason = "process_exited", preserveThread = true })
   if self.activeTurn and not self.activeTurn.finished then
     self.activeTurn:finishFailed(message, "protocol", true)
   end
@@ -1605,7 +1609,7 @@ function AcpSession:onExit(info)
 
   if not self.closing then
     self.broken = true
-    self:emitSessionExpired()
+    self:emitSessionExpired({ reason = "process_exited", preserveThread = true })
     if self.activeTurn and not self.activeTurn.finished then
       self.activeTurn:finishFailed(errMsg, "connection_lost", true)
     end
@@ -2320,8 +2324,14 @@ local function startTurn(sessionId, input)
     end)
     if not subOk then
       sess.broken = true
-      sess:emitSessionExpired()
+      sess:emitSessionExpired({ reason = "process_exited", preserveThread = true })
       turn:finishFailed(errorToString(subErr), "connection_lost", true)
+    else
+      sess.emit({
+        type = "turn_started",
+        sessionId = sessionId,
+        turnId = turnId,
+      })
     end
     return turn:awaitDone()
   end)
