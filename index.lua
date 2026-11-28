@@ -2326,6 +2326,12 @@ local function startTurn(sessionId, input)
       sess.broken = true
       sess:emitSessionExpired({ reason = "process_exited", preserveThread = true })
       turn:finishFailed(errorToString(subErr), "connection_lost", true)
+    else
+      sess.emit({
+        type = "turn_started",
+        sessionId = sessionId,
+        turnId = turnId,
+      })
     end
     return turn:awaitDone()
   end)
