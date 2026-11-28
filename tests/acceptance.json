@@ -1,0 +1,20 @@
+{
+  "skip_scenarios": ["mcp-session", "mcp-always"],
+  "full_access_scenarios": ["full-access", "background"],
+  "api_key_env": "GEMINI_API_KEY",
+  "plugin_options": {
+    "effort": "low"
+  },
+  "inspect_mcp_tool": true,
+  "mcp_prompt_tool": "MCP 工具 test/get_value",
+  "mcp_approval_action": "mcp__test__get_value",
+  "command_approval_action": "command_execution",
+  "steer_input": "Reply with one short sentence.",
+  "process_match": ["acp"],
+  "process_env_key": "HOME",
+  "instruction_files": ["AGENTS.md", "GEMINI.md"],
+  "refresh_file": "GEMINI.md",
+  "refresh_wait_seconds": 6,
+  "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
+  "prepare_script": "tests/prepare-e2e.sh"
+}

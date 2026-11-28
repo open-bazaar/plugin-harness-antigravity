@@ -6,33 +6,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/open-bazaar/test-bazaar-plugin/fixtures"
+	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
 
-func TestOfflinePackageAndInspect(t *testing.T) {
-	bcnBin := resolveBCNBin(t)
-	tmp := t.TempDir()
-	homeDir := filepath.Join(tmp, "home")
-	pluginZip := filepath.Join(tmp, "harness-antigravity.zip")
-
-	entries := packagePluginDir(t, "..", pluginZip)
-	if len(entries) == 0 {
-		t.Fatal("packaged plugin.zip has no entries")
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry, "tests/") || strings.HasPrefix(entry, ".") {
-			t.Fatalf("unexpected non-runtime file leaked into plugin.zip: %s", entry)
-		}
-	}
-
-	insp := runBCN(t, bcnBin, homeDir, nil, "plugin", "inspect", "--dry-run", pluginZip)
-	if !strings.Contains(insp, "harness-antigravity") {
-		t.Fatalf("expected harness-antigravity in inspect output:\n%s", insp)
-	}
-	installPluginZip(t, bcnBin, homeDir, pluginZip)
-}
-
 func TestOfflineFakeCLIE2E(t *testing.T) {
-	bcnBin := resolveBCNBin(t)
+	bcnBin, err := bcnacceptance.ResolveBCNBin("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
 	agyHome := filepath.Join(tmp, "agy-home")
@@ -48,60 +31,76 @@ func TestOfflineFakeCLIE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fakeCLI := buildGoBinary(t, filepath.Join("fixtures", "fakecli"), filepath.Join(tmp, "fake-agy"))
+	fakeCLI, err := bcnacceptance.BuildGoBinary(filepath.Join("fixtures", "fakecli"), filepath.Join(tmp, "fake-agy"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	pluginZip := filepath.Join(tmp, "harness-antigravity.zip")
 	channelZip := filepath.Join(tmp, "channel-e2e.zip")
-	packagePluginDir(t, "..", pluginZip)
-	packagePluginDir(t, filepath.Join("fixtures", "channel"), channelZip)
-
-	installPluginZip(t, bcnBin, homeDir, pluginZip)
-	installPluginZip(t, bcnBin, homeDir, channelZip)
-	patchReceiptOverrides(t, homeDir, "harness-antigravity", receiptOverrides{
+	if _, err := bcnacceptance.PackagePluginDir("..", pluginZip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcnacceptance.PackageEmbedFS(fixtures.FS, "channel", channelZip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcnacceptance.InstallPluginZip(bcnBin, homeDir, pluginZip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcnacceptance.InstallPluginZip(bcnBin, homeDir, channelZip); err != nil {
+		t.Fatal(err)
+	}
+	if err := bcnacceptance.PatchReceiptOverrides(homeDir, "harness-antigravity", bcnacceptance.ReceiptOverrides{
 		ExecOverrides: map[string]string{"agy": fakeCLI},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	chSrv := newE2EChannelServer()
+	chSrv := bcnacceptance.NewE2EChannelServer()
 	defer chSrv.Close()
 
 	const agentID = "assistant"
-	writeAgyNodeConfig(t, homeDir, agyConfigOptions{
-		AgentID:     agentID,
-		ChannelURL:  chSrv.URL(),
-		Mode:        "session",
-		Sandbox:     "workspace-write",
-		IdleTimeout: 0,
-		Model:       "fake-agy-1",
-		Effort:      "low",
-	})
+	if err := bcnacceptance.WriteHarnessNodeConfig(homeDir, agentID, "harness-antigravity", chSrv.URL(), "workspace-write", 0, map[string]any{
+		"model":  "fake-agy-1",
+		"effort": "low",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	env := map[string]string{
 		"HOME":        agyHome,
 		"USERPROFILE": agyHome,
 	}
 
-	// 1. Offline bcn agent inspect against fake agy CLI + local MCP tool schema cache.
-	inspectOut := runBCN(t, bcnBin, homeDir, env, "agent", "inspect", agentID)
+	inspectOut, err := bcnacceptance.RunBCN(bcnBin, homeDir, env, "agent", "inspect", agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{"harness-antigravity", "true", "1.5.16"} {
 		if !strings.Contains(inspectOut, want) {
 			t.Fatalf("expected %q in bcn agent inspect output:\n%s", want, inspectOut)
 		}
 	}
 
-	// 2. Live bcn run turn with approval prompt -> real injected `bcc message send` -> clean shutdown.
-	artDir := artifactDir(t, "offline-antigravity")
-	node := startBCNNode(t, bcnBin, homeDir, env, filepath.Join(artDir, "node.log"))
+	artDir, err := bcnacceptance.ArtifactDir("", "offline-antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := bcnacceptance.StartBCNNode(bcnBin, homeDir, env, filepath.Join(artDir, "node.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() {
-		node.dumpEventsToFile(filepath.Join(artDir, "audit.jsonl"))
+		node.DumpEventsToFile(filepath.Join(artDir, "audit.jsonl"))
 		_ = node.Stop()
 	}()
 
-	if _, err := node.waitEvent(20*time.Second, 0, func(ev auditEvent) bool {
+	if _, err := node.WaitEvent(20*time.Second, 0, func(ev bcnacceptance.AuditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-e2e"
 	}); err != nil {
 		t.Fatalf("wait channel.connected: %v\nlog:\n%s", err, node.LogText())
 	}
 
-	reports, err := node.inspectHarnesses(agentID)
+	reports, err := node.InspectHarnesses(agentID)
 	if err != nil || len(reports) != 1 || !reports[0].Result.Available || reports[0].Result.Version != "1.5.16" {
 		t.Fatalf("unexpected online agents.inspect report: reports=%+v err=%v", reports, err)
 	}
@@ -127,13 +126,13 @@ func TestOfflineFakeCLIE2E(t *testing.T) {
 	chSrv.PushDM("offline-msg-1", "Please say hello via bcc.")
 	approveDeadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(approveDeadline) {
-		if node.approvePendingReviews(agentID) > 0 {
+		if node.ApprovePendingReviews(agentID) > 0 {
 			break
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if _, err := node.waitEvent(30*time.Second, 0, func(ev auditEvent) bool {
+	if _, err := node.WaitEvent(30*time.Second, 0, func(ev bcnacceptance.AuditEvent) bool {
 		return ev.Type == "harness.turn_completed" && ev.PluginID == "harness-antigravity"
 	}); err != nil {
 		t.Fatalf("wait harness.turn_completed: %v\nlog:\n%s", err, node.LogText())
@@ -142,21 +141,20 @@ func TestOfflineFakeCLIE2E(t *testing.T) {
 	if chSrv.PromptsCount() == 0 {
 		t.Fatalf("expected at least one interactive approval prompt in workspace-write mode")
 	}
-	outs := chSrv.OutboundSince(0)
 	foundReply := false
-	for _, m := range outs {
+	for _, m := range chSrv.OutboundSince(0) {
 		if strings.Contains(m.Body, "FAKE_AGY_OK") {
 			foundReply = true
 			break
 		}
 	}
 	if !foundReply {
-		t.Fatalf("expected FAKE_AGY_OK via real bcc message send, got outbound=%+v", outs)
+		t.Fatalf("expected FAKE_AGY_OK via real bcc message send, got outbound=%+v", chSrv.OutboundSince(0))
 	}
 
-	evs, err := node.eventsSince(0)
+	evs, err := node.EventsSince(0)
 	if err != nil {
-		t.Fatalf("eventsSince: %v", err)
+		t.Fatalf("EventsSince: %v", err)
 	}
 	hasUsage, hasApprovalDecided := false, false
 	for _, ev := range evs {
@@ -174,13 +172,12 @@ func TestOfflineFakeCLIE2E(t *testing.T) {
 		t.Fatalf("expected approval.decided=approve:once event")
 	}
 
-	// Verify clean teardown and zero lingering child processes on Linux.
-	beforeStopChildren := linuxDescendants(node.PID())
+	beforeStopChildren := bcnacceptance.LinuxDescendants(node.PID())
 	if err := node.Stop(); err != nil {
 		t.Fatalf("node.Stop returned error: %v", err)
 	}
 	for _, child := range beforeStopChildren {
-		if pidAliveLinux(child.PID) {
+		if bcnacceptance.PIDAliveLinux(child.PID) {
 			t.Fatalf("leaked child process after bcn stop: pid=%d cmd=%q", child.PID, child.Cmdline)
 		}
 	}
