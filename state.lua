@@ -773,8 +773,14 @@ end
 
 -- Classify error text from trailing ACP error chunks or Antigravity error steps
 -- (0.3 parity with bazaar_contrib_antigravity/state.py:classify_step_error).
-local function classifyErrorText(rawText)
+local MAX_ERROR_PAYLOAD_BYTES = 16384
+local ERROR_STEP_TYPE = 17
+
+local function classifyErrorText(rawText, fromStepPayload)
   local text = tostring(rawText or "")
+  if #text > MAX_ERROR_PAYLOAD_BYTES then
+    text = text:sub(1, MAX_ERROR_PAYLOAD_BYTES)
+  end
   if text:find("messages%.%d+%.content%.%d+%.thinking%.signature: Field required")
     or text:find("messages%.%d+%.content%.%d+: Invalid `signature` in `thinking` block")
     or text:find("INVALID_THINKING_SIGNATURE", 1, true)
@@ -822,12 +828,516 @@ local function classifyErrorText(rawText)
     }
   end
 
+  if fromStepPayload then
+    return {
+      message = "Antigravity stopped this turn because of an error.",
+      code = nil,
+      sessionBroken = false,
+    }
+  end
   local cleaned = trim(text)
   return {
     message = cleaned ~= "" and cleaned or "Antigravity stopped this turn because of an error.",
     code = nil,
     sessionBroken = false,
   }
+end
+
+-- Minimal read-only SQLite 3 table B-tree + WAL reader for conversations/<id>.db `steps` table
+-- (0.3 I13 parity without requiring a native SQLite driver in the sandboxed plugin runtime).
+local function openStepsSqlite(dbPath)
+  if not fs or type(fs.readFile) ~= "function" then
+    return nil
+  end
+  local okDb, rawDb = pcall(fs.readFile, dbPath)
+  if not okDb or type(rawDb) ~= "string" or #rawDb < 100 or rawDb:sub(1, 16) ~= "SQLite format 3\0" then
+    return nil
+  end
+
+  local function u16be(s, p)
+    local b1, b2 = string.byte(s, p, p + 1)
+    if not b2 then return 0 end
+    return (b1 << 8) | b2
+  end
+  local function u32be(s, p)
+    local b1, b2, b3, b4 = string.byte(s, p, p + 3)
+    if not b4 then return 0 end
+    return (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+  end
+  local function readVarint(s, p)
+    local v = 0
+    local n = #s
+    for i = 0, 8 do
+      if p + i > n then
+        return nil, p
+      end
+      local b = string.byte(s, p + i)
+      if i == 8 then
+        v = (v << 8) | b
+        return v, p + 9
+      end
+      v = (v << 7) | (b & 0x7F)
+      if (b & 0x80) == 0 then
+        return v, p + i + 1
+      end
+    end
+    return v, p + 9
+  end
+  local function readSignedInt(s, p, len)
+    if len == 0 then return 0 end
+    local v = string.byte(s, p) or 0
+    if v >= 128 then v = v - 256 end
+    for i = 1, len - 1 do
+      v = (v << 8) | (string.byte(s, p + i) or 0)
+    end
+    return v
+  end
+
+  local pageSize = u16be(rawDb, 17)
+  if pageSize == 1 then pageSize = 65536 end
+  if pageSize < 512 or (pageSize & (pageSize - 1)) ~= 0 then
+    return nil
+  end
+  local reserved = string.byte(rawDb, 21) or 0
+  local usableSize = pageSize - reserved
+  if usableSize < 480 then
+    return nil
+  end
+
+  -- Overlay committed WAL frames if conversations/<id>.db-wal exists and is not a symlink.
+  local walPages = {}
+  local walPath = dbPath .. "-wal"
+  local walSt = safeLstat(walPath)
+  if walSt and walSt.exists and not walSt.isSymlink and not walSt.isDir then
+    local okWal, rawWal = pcall(fs.readFile, walPath)
+    if okWal and type(rawWal) == "string" and #rawWal >= 32 then
+      local magic = u32be(rawWal, 1)
+      local walPageSize = u32be(rawWal, 9)
+      if (magic == 0x377F0682 or magic == 0x377F0683) and walPageSize == pageSize then
+        local salt1 = u32be(rawWal, 17)
+        local salt2 = u32be(rawWal, 21)
+        local frameLen = 24 + pageSize
+        local pending = {}
+        local pos = 33
+        while pos + frameLen - 1 <= #rawWal do
+          local fPage = u32be(rawWal, pos)
+          local fDbSize = u32be(rawWal, pos + 4)
+          local fSalt1 = u32be(rawWal, pos + 8)
+          local fSalt2 = u32be(rawWal, pos + 12)
+          if fSalt1 ~= salt1 or fSalt2 ~= salt2 or fPage == 0 then
+            break
+          end
+          pending[fPage] = rawWal:sub(pos + 24, pos + 24 + pageSize - 1)
+          if fDbSize > 0 then
+            for pg, bytes in pairs(pending) do
+              walPages[pg] = bytes
+            end
+            pending = {}
+          end
+          pos = pos + frameLen
+        end
+      end
+    end
+  end
+
+  local function getPage(pgNo)
+    if not pgNo or pgNo < 1 then
+      return nil
+    end
+    local wp = walPages[pgNo]
+    if wp then
+      return wp
+    end
+    local startByte = (pgNo - 1) * pageSize + 1
+    if startByte + pageSize - 1 > #rawDb then
+      return nil
+    end
+    return rawDb:sub(startByte, startByte + pageSize - 1)
+  end
+
+  local function readPayload(pageBuf, startPos, payloadSize, maxBytes)
+    local want = payloadSize
+    if maxBytes and want > maxBytes then
+      want = maxBytes
+    end
+    local maxLocal = usableSize - 35
+    local minLocal = ((usableSize - 12) * 32) // 255 - 23
+    local localSize = payloadSize
+    if payloadSize > maxLocal then
+      local k = minLocal + ((payloadSize - minLocal) % (usableSize - 4))
+      localSize = (k <= maxLocal) and k or minLocal
+    end
+    local firstTake = math.min(localSize, want)
+    local chunks = { pageBuf:sub(startPos, startPos + firstTake - 1) }
+    local got = #chunks[1]
+    if got >= want or payloadSize <= maxLocal then
+      return table.concat(chunks)
+    end
+    local ovPage = u32be(pageBuf, startPos + localSize)
+    local hops = 0
+    while ovPage ~= 0 and got < want and hops < 1024 do
+      hops = hops + 1
+      local ovBuf = getPage(ovPage)
+      if not ovBuf then
+        break
+      end
+      ovPage = u32be(ovBuf, 1)
+      local take = math.min(usableSize - 4, want - got)
+      chunks[#chunks + 1] = ovBuf:sub(5, 5 + take - 1)
+      got = got + take
+    end
+    return table.concat(chunks)
+  end
+
+  local function decodeRecord(payload, rowid, maxColBytes)
+    local hdrSize, pos = readVarint(payload, 1)
+    if not hdrSize or hdrSize < 1 or hdrSize > #payload then
+      return nil
+    end
+    local serialTypes = {}
+    local hdrEnd = hdrSize
+    while pos <= hdrEnd do
+      local st, nextPos = readVarint(payload, pos)
+      if not st or nextPos <= pos then
+        break
+      end
+      serialTypes[#serialTypes + 1] = st
+      pos = nextPos
+    end
+    local dataPos = hdrEnd + 1
+    local cols = { _rowid = rowid }
+    for i, st in ipairs(serialTypes) do
+      if st == 0 then
+        cols[i] = nil
+      elseif st == 1 then
+        cols[i] = readSignedInt(payload, dataPos, 1); dataPos = dataPos + 1
+      elseif st == 2 then
+        cols[i] = readSignedInt(payload, dataPos, 2); dataPos = dataPos + 2
+      elseif st == 3 then
+        cols[i] = readSignedInt(payload, dataPos, 3); dataPos = dataPos + 3
+      elseif st == 4 then
+        cols[i] = readSignedInt(payload, dataPos, 4); dataPos = dataPos + 4
+      elseif st == 5 then
+        cols[i] = readSignedInt(payload, dataPos, 6); dataPos = dataPos + 6
+      elseif st == 6 then
+        cols[i] = readSignedInt(payload, dataPos, 8); dataPos = dataPos + 8
+      elseif st == 7 then
+        cols[i] = nil; dataPos = dataPos + 8
+      elseif st == 8 then
+        cols[i] = 0
+      elseif st == 9 then
+        cols[i] = 1
+      elseif st >= 12 then
+        local byteLen = (st % 2 == 0) and ((st - 12) // 2) or ((st - 13) // 2)
+        local take = byteLen
+        if maxColBytes and take > maxColBytes then
+          take = maxColBytes
+        end
+        if dataPos <= #payload then
+          cols[i] = payload:sub(dataPos, math.min(#payload, dataPos + take - 1))
+        else
+          cols[i] = ""
+        end
+        dataPos = dataPos + byteLen
+      end
+    end
+    return cols
+  end
+
+  local function walkTableBTree(rootPage, visitor, maxPayloadBytes)
+    local visited = {}
+    local function visit(pgNo, depth)
+      if depth > 64 or visited[pgNo] then
+        return
+      end
+      visited[pgNo] = true
+      local buf = getPage(pgNo)
+      if not buf then
+        return
+      end
+      local hdrOff = (pgNo == 1) and 101 or 1
+      local ptype = string.byte(buf, hdrOff)
+      local cellCount = u16be(buf, hdrOff + 3)
+      if ptype == 0x05 then -- interior table b-tree
+        local rightMost = u32be(buf, hdrOff + 8)
+        local ptrStart = hdrOff + 12
+        for i = 0, cellCount - 1 do
+          local cOff = u16be(buf, ptrStart + i * 2) + 1
+          local leftChild = u32be(buf, cOff)
+          visit(leftChild, depth + 1)
+        end
+        visit(rightMost, depth + 1)
+      elseif ptype == 0x0D then -- leaf table b-tree
+        local ptrStart = hdrOff + 8
+        for i = 0, cellCount - 1 do
+          local cOff = u16be(buf, ptrStart + i * 2) + 1
+          local payloadSize, p1 = readVarint(buf, cOff)
+          local rowid, p2 = readVarint(buf, p1)
+          if payloadSize and rowid then
+            local payload = readPayload(buf, p2, payloadSize, maxPayloadBytes)
+            local cols = decodeRecord(payload, rowid, maxPayloadBytes)
+            if cols then
+              visitor(cols, buf, p2, payloadSize, rowid)
+            end
+          end
+        end
+      end
+    end
+    visit(rootPage, 0)
+  end
+
+  local function serialTypeLen(st)
+    if st == 0 or st == 8 or st == 9 then return 0
+    elseif st == 1 then return 1
+    elseif st == 2 then return 2
+    elseif st == 3 then return 3
+    elseif st == 4 then return 4
+    elseif st == 5 then return 6
+    elseif st == 6 or st == 7 then return 8
+    elseif st >= 12 then
+      return (st % 2 == 0) and ((st - 12) // 2) or ((st - 13) // 2)
+    end
+    return 0
+  end
+
+  local function readColumnBytes(buf, p2, payloadSize, targetCol, maxColBytes)
+    -- Read enough of the record header to locate targetCol's exact byte offset and length.
+    local probe = readPayload(buf, p2, payloadSize, 512)
+    local hdrSize, pos = readVarint(probe, 1)
+    if not hdrSize or hdrSize < 1 then
+      return ""
+    end
+    if hdrSize > #probe then
+      probe = readPayload(buf, p2, payloadSize, math.min(hdrSize, 65536))
+    end
+    local offset = hdrSize + 1
+    local targetSt = nil
+    local colIdx = 0
+    while pos <= hdrSize and colIdx < targetCol do
+      local st, nextPos = readVarint(probe, pos)
+      if not st or nextPos <= pos then
+        break
+      end
+      colIdx = colIdx + 1
+      if colIdx == targetCol then
+        targetSt = st
+        break
+      end
+      offset = offset + serialTypeLen(st)
+      pos = nextPos
+    end
+    if not targetSt or targetSt < 12 then
+      return ""
+    end
+    local byteLen = serialTypeLen(targetSt)
+    local take = math.min(byteLen, maxColBytes)
+    local wantEnd = offset + take - 1
+    local MAX_CELL_READ = 4 * 1024 * 1024
+    if wantEnd > MAX_CELL_READ then
+      return ""
+    end
+    local full = readPayload(buf, p2, payloadSize, wantEnd)
+    if offset > #full then
+      return ""
+    end
+    return full:sub(offset, math.min(#full, wantEnd))
+  end
+
+  -- Locate `steps` table rootpage & schema from sqlite_master (page 1).
+  local stepsRoot, stepsSql = nil, nil
+  walkTableBTree(1, function(cols)
+    if cols[1] == "table" and cols[2] == "steps" and type(cols[4]) == "number" then
+      stepsRoot = cols[4]
+      stepsSql = type(cols[5]) == "string" and cols[5] or ""
+    end
+  end, 4096)
+  if not stepsRoot then
+    return nil
+  end
+
+  local function stripIdent(raw)
+    local s = trim(raw or "")
+    local inner = s:match('^"([^"]+)"')
+      or s:match("^`([^`]+)`")
+      or s:match("^%[([^%]]+)%]")
+      or s:match("^([A-Za-z_][A-Za-z0-9_]*)")
+    return inner and inner:lower() or nil
+  end
+
+  -- Parse column positions and whether `idx` is an INTEGER PRIMARY KEY alias for rowid
+  -- (both inline `idx INTEGER PRIMARY KEY` and table-level `PRIMARY KEY (idx)`).
+  local idxCol, idxIsInteger, idxIsRowid, typeCol, payloadCol = nil, false, false, nil, nil
+  local tablePkCol = nil
+  local body = stepsSql:match("%((.*)%)")
+  if body then
+    local colIndex = 0
+    local depth = 0
+    local startPos = 1
+    local function handleDef(def)
+      local cleaned = trim(def)
+      if cleaned == "" then return end
+      local upper = cleaned:upper()
+      local pkInside = upper:match("^PRIMARY%s+KEY%s*%(([^)]+)%)")
+        or upper:match("^CONSTRAINT%s+%S+%s+PRIMARY%s+KEY%s*%(([^)]+)%)")
+      if pkInside then
+        if not pkInside:find(",", 1, true) then
+          local origInside = cleaned:match("[Pp][Rr][Ii][Mm][Aa][Rr][Yy]%s+[Kk][Ee][Yy]%s*%(([^)]+)%)")
+          tablePkCol = stripIdent(origInside)
+        end
+        return
+      end
+      if upper:find("^PRIMARY%s+KEY") or upper:find("^UNIQUE") or upper:find("^CHECK")
+        or upper:find("^FOREIGN%s+KEY") or upper:find("^CONSTRAINT")
+      then
+        return
+      end
+      colIndex = colIndex + 1
+      local low = stripIdent(cleaned)
+      if low then
+        if low == "idx" then
+          idxCol = colIndex
+          if upper:find("INTEGER") then
+            idxIsInteger = true
+          end
+          if upper:find("INTEGER%s+PRIMARY%s+KEY") then
+            idxIsRowid = true
+          end
+        elseif low == "step_type" then
+          typeCol = colIndex
+        elseif low == "step_payload" then
+          payloadCol = colIndex
+        end
+      end
+    end
+    for i = 1, #body do
+      local ch = string.byte(body, i)
+      if ch == 40 then depth = depth + 1
+      elseif ch == 41 then depth = math.max(0, depth - 1)
+      elseif ch == 44 and depth == 0 then
+        handleDef(body:sub(startPos, i - 1))
+        startPos = i + 1
+      end
+    end
+    handleDef(body:sub(startPos))
+  end
+  if idxIsInteger and tablePkCol == "idx" then
+    idxIsRowid = true
+  end
+  if not idxCol or not typeCol or not payloadCol then
+    return nil
+  end
+
+  return {
+    walkSteps = function(visitor, maxPayloadBytes)
+      walkTableBTree(stepsRoot, function(cols, buf, p2, payloadSize)
+        local rowIdx = cols[idxCol]
+        if rowIdx == nil and idxIsRowid then
+          rowIdx = cols._rowid
+        end
+        if type(rowIdx) == "number" then
+          visitor(rowIdx, cols[typeCol], buf, p2, payloadSize)
+        end
+      end, maxPayloadBytes)
+    end,
+    readStepPayload = function(buf, p2, payloadSize, maxBytes)
+      return readColumnBytes(buf, p2, payloadSize, payloadCol, maxBytes)
+    end,
+  }
+end
+
+local function readLastStepIndex(sessionId, profileRoot)
+  if profileRoot == nil then
+    profileRoot = DEFAULT_PROFILE_ROOT
+  end
+  local validId = validSessionId(sessionId)
+  if not validId then
+    return nil
+  end
+  local rootSt = safeLstat(profileRoot)
+  if rootSt and (rootSt.isSymlink or (rootSt.exists and not rootSt.isDir)) then
+    return nil
+  end
+  local convPath = profileRoot .. "/conversations"
+  local convSt = safeLstat(convPath)
+  if not convSt or not convSt.exists then
+    return -1
+  end
+  if convSt.isSymlink or not convSt.isDir then
+    return nil
+  end
+  local dbPath = convPath .. "/" .. validId .. ".db"
+  local st = safeLstat(dbPath)
+  if not st or not st.exists then
+    return -1
+  end
+  if st.isSymlink or st.isDir then
+    return nil
+  end
+  local ok, maxIdx = pcall(function()
+    local db = openStepsSqlite(dbPath)
+    if not db then
+      return nil
+    end
+    local highest = -1
+    db.walkSteps(function(rowIdx)
+      if rowIdx > highest then
+        highest = rowIdx
+      end
+    end, 512)
+    return highest
+  end)
+  if not ok then
+    return nil
+  end
+  return maxIdx
+end
+
+local function readStepError(sessionId, afterIndex, profileRoot)
+  if afterIndex == nil then
+    return nil
+  end
+  if profileRoot == nil then
+    profileRoot = DEFAULT_PROFILE_ROOT
+  end
+  local validId = validSessionId(sessionId)
+  if not validId then
+    return nil
+  end
+  local dbPath = managedPath(profileRoot, { "conversations", validId .. ".db" }, false)
+  if not dbPath then
+    return nil
+  end
+  local ok, outcome = pcall(function()
+    local db = openStepsSqlite(dbPath)
+    if not db then
+      return nil
+    end
+    local bestIdx = afterIndex
+    local bestType = nil
+    local bestBuf, bestP2, bestSize = nil, nil, nil
+    db.walkSteps(function(rowIdx, stepType, buf, p2, payloadSize)
+      if rowIdx > bestIdx then
+        bestIdx = rowIdx
+        bestType = stepType
+        bestBuf = buf
+        bestP2 = p2
+        bestSize = payloadSize
+      end
+    end, 512)
+    if bestType ~= ERROR_STEP_TYPE or not bestBuf then
+      return nil
+    end
+    local rawPayload = db.readStepPayload(bestBuf, bestP2, bestSize, MAX_ERROR_PAYLOAD_BYTES)
+    local text = ""
+    if type(rawPayload) == "string" and rawPayload ~= "" then
+      text = decodeUtf8(rawPayload:sub(1, MAX_ERROR_PAYLOAD_BYTES), false)
+    end
+    return classifyErrorText(text, true)
+  end)
+  if not ok then
+    return nil
+  end
+  return outcome
 end
 
 local function readLastTranscriptError(sessionId, profileRoot)
@@ -848,7 +1358,7 @@ local function readLastTranscriptError(sessionId, profileRoot)
       or (type(step.error) == "string" and step.error)
       or (type(step.message) == "string" and step.message)
       or ""
-    return classifyErrorText(content)
+    return classifyErrorText(content, false)
   end
   return nil
 end
@@ -859,8 +1369,11 @@ return {
   MAX_DETACHED_CHILDREN = MAX_DETACHED_CHILDREN,
   MAX_MESSAGE_FILES = MAX_MESSAGE_FILES,
   TRANSCRIPT_MAX_TAIL_BYTES = TRANSCRIPT_MAX_TAIL_BYTES,
+  MAX_ERROR_PAYLOAD_BYTES = MAX_ERROR_PAYLOAD_BYTES,
   resolveProfileRoot = resolveProfileRoot,
   classifyErrorText = classifyErrorText,
+  readLastStepIndex = readLastStepIndex,
+  readStepError = readStepError,
   readLastTranscriptError = readLastTranscriptError,
   decodeUtf8 = decodeUtf8,
   parseModelsOutput = parseModelsOutput,

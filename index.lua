@@ -264,6 +264,14 @@ local function positiveTimeoutSec(raw, fallbackSec)
   return fallbackSec
 end
 
+local function nonNegativeTimeoutSec(raw, fallbackSec)
+  local n = tonumber(raw)
+  if isFiniteNumber(n) and n >= 0 then
+    return n
+  end
+  return fallbackSec
+end
+
 local function resolveApiKey(config)
   local s1, s2 = nil, nil
   if type(secrets.get) == "function" then
@@ -913,22 +921,27 @@ function AcpTurn:handleUpdate(update)
     end
     if update.status == "completed" or update.status == "failed" then
       local rawOut = merged.rawOutput
-      local errMsg = ""
       if update.status == "failed" then
-        if isPlainObject(rawOut) and type(rawOut.error) == "string" then
-          errMsg = rawOut.error
-        else
-          errMsg = "tool failed"
-        end
+        local errMsg = (isPlainObject(rawOut) and type(rawOut.error) == "string" and rawOut.error ~= "")
+          and rawOut.error
+          or "tool failed"
+        self.session.emit({
+          type = "tool_failed",
+          sessionId = self.session.localId,
+          turnId = self.id,
+          toolName = name,
+          toolCallId = callId,
+          error = errMsg,
+        })
+      else
+        self.session.emit({
+          type = "tool_completed",
+          sessionId = self.session.localId,
+          turnId = self.id,
+          toolName = name,
+          toolCallId = callId,
+        })
       end
-      self.session.emit({
-        type = "tool_completed",
-        sessionId = self.session.localId,
-        turnId = self.id,
-        toolName = name,
-        toolCallId = callId,
-        error = errMsg,
-      })
     end
   elseif kind == "usage_update" then
     if isFiniteNumber(update.size) then
@@ -1113,11 +1126,21 @@ function AcpTurn:_runSettleLoop(gen)
   local function finishClassifiedError(classified)
     if classified.sessionBroken then
       self.session.broken = true
-      self.session:emitSessionExpired({ reason = "process_exited", preserveThread = true })
-      self:finishFailed(classified.message, "execution", true)
+      -- 0.3 I13 parity: clear provider_thread_id (preserveThread=false) so the next turn
+      -- opens a fresh session/new instead of looping on INVALID_THINKING_SIGNATURE.
+      self.session:emitSessionExpired({ reason = "session_corrupted", preserveThread = false })
+      self:finishFailed(classified.message, "execution", false, classified.code)
     else
-      self:finishFailed(classified.message, "execution", false)
+      self:finishFailed(classified.message, "execution", false, classified.code)
     end
+  end
+
+  local function readHiddenTurnError(profileRoot)
+    local stepErr = state.readStepError(self.session.providerSessionId, self.stepWatermark, profileRoot)
+    if stepErr then
+      return stepErr
+    end
+    return state.readLastTranscriptError(self.session.providerSessionId, profileRoot)
   end
 
   local function settleStep()
@@ -1156,8 +1179,16 @@ function AcpTurn:_runSettleLoop(gen)
     end
 
     if reason == "refusal" then
-      local rawErr = self.trailingError or "Antigravity stopped the turn with refusal"
-      finishClassifiedError(state.classifyErrorText(rawErr))
+      if self.trailingError ~= nil then
+        finishClassifiedError(state.classifyErrorText(self.trailingError, false))
+        return false
+      end
+      local hiddenErr = readHiddenTurnError(profileRoot)
+      if hiddenErr then
+        finishClassifiedError(hiddenErr)
+        return false
+      end
+      finishClassifiedError(state.classifyErrorText("Antigravity stopped the turn with refusal", false))
       return false
     end
 
@@ -1167,7 +1198,7 @@ function AcpTurn:_runSettleLoop(gen)
         self:_waitOrWake(self._quietDeadlineMs - now)
         return true
       end
-      finishClassifiedError(state.classifyErrorText(self.trailingError))
+      finishClassifiedError(state.classifyErrorText(self.trailingError, false))
       return false
     end
 
@@ -1187,9 +1218,9 @@ function AcpTurn:_runSettleLoop(gen)
         self:_waitOrWake(math.min(DEFERRED_POLL_MS, remaining))
         return true
       end
-      local transcriptErr = state.readLastTranscriptError(self.session.providerSessionId, profileRoot)
-      if transcriptErr then
-        finishClassifiedError(transcriptErr)
+      local hiddenErr = readHiddenTurnError(profileRoot)
+      if hiddenErr then
+        finishClassifiedError(hiddenErr)
         return false
       end
       self:finishCompleted()
@@ -1219,9 +1250,9 @@ function AcpTurn:_runSettleLoop(gen)
     if self._woken then
       return true
     end
-    local transcriptErr = state.readLastTranscriptError(self.session.providerSessionId, profileRoot)
-    if transcriptErr then
-      finishClassifiedError(transcriptErr)
+    local hiddenErr = readHiddenTurnError(profileRoot)
+    if hiddenErr then
+      finishClassifiedError(hiddenErr)
       return false
     end
     self:finishCompleted()
@@ -1313,18 +1344,18 @@ function AcpTurn:finishCancelled()
   self.completed = false
   self._settleGen = self._settleGen + 1
   self:signalWake()
-  local msg = "Antigravity turn was cancelled"
   self.session.emit({
-    type = "turn_failed",
+    type = "turn_cancelled",
     sessionId = self.session.localId,
     turnId = self.id,
-    error = msg,
-    failureReason = "interrupted",
   })
-  self:_resolveDone(false, msg)
+  self:_resolveDone(true, {
+    status = "cancelled",
+    stopReason = "cancelled",
+  })
 end
 
-function AcpTurn:finishFailed(message, failureReason, reconcile)
+function AcpTurn:finishFailed(message, failureReason, reconcile, code)
   if self.finished then
     return
   end
@@ -1336,15 +1367,24 @@ function AcpTurn:finishFailed(message, failureReason, reconcile)
     type(message) == "string" and message or tostring(message or ""),
     "Antigravity turn failed"
   )
-  self.session.emit({
+  local ev = {
     type = "turn_failed",
     sessionId = self.session.localId,
     turnId = self.id,
     error = errText,
     failureReason = failureReason or "execution",
     reconcile = reconcile == true,
+  }
+  if isNonEmptyString(code) then
+    ev.code = code
+  end
+  self.session.emit(ev)
+  self:_resolveDone(true, {
+    status = "failed",
+    failureReason = failureReason or "execution",
+    error = errText,
+    reconcile = reconcile == true,
   })
-  self:_resolveDone(false, errText)
 end
 
 -- ---------- AcpSession ----------
@@ -1730,6 +1770,12 @@ function AcpSession:handlePacket(packet)
         if tok ~= nil then
           task.wakeup(tok, "cancelled")
         end
+        self.emit({
+          type = "approval_cancelled",
+          sessionId = self.localId,
+          turnId = self.activeTurn and self.activeTurn.id or "",
+          requestId = reqState.requestId,
+        })
       end
       if self.activeTurn then
         self.activeTurn:signalWake()
@@ -1966,7 +2012,7 @@ function AcpSession:hasDetachedChildren()
   if self.closed or not (self.proc and type(self.proc.hasDetachedChildren) == "function") then
     return false
   end
-  local ok, res = pcall(self.proc.hasDetachedChildren, self.proc)
+  local ok, res = pcall(self.proc.hasDetachedChildren, self.proc, makeArray({ "agy", "antigravity" }))
   return ok and res == true
 end
 
@@ -1989,8 +2035,9 @@ end
 
 local closeSession
 
-local function inspect(_ctx, config)
+local function inspect(ctx, config)
   local cfg = type(config) == "table" and config or {}
+  local workspace = (type(ctx) == "table" and isNonEmptyString(ctx.workspace)) and ctx.workspace or nil
   local env = {}
   local apiKey = resolveApiKey(cfg)
   if apiKey then
@@ -2003,7 +2050,7 @@ local function inspect(_ctx, config)
     return math.max(1, deadlineMs - nowMs())
   end
 
-  local ver = runCommandCollect("agy", { "--version" }, env, remainingMs())
+  local ver = runCommandCollect("agy", { "--version" }, env, remainingMs(), workspace)
   if ver.code ~= 0 then
     local errText = trim(ver.stderr)
     return {
@@ -2029,7 +2076,7 @@ local function inspect(_ctx, config)
     }
   end
 
-  local modelsRes = runCommandCollect("agy", { "models" }, env, remainingMs())
+  local modelsRes = runCommandCollect("agy", { "models" }, env, remainingMs(), workspace)
   if modelsRes.code ~= 0 then
     local errText = trim(modelsRes.stderr)
     return {
@@ -2054,7 +2101,7 @@ local function inspect(_ctx, config)
     }
   end
 
-  local mcpRes = runCommandCollect("agy", { "mcp", "list" }, env, remainingMs())
+  local mcpRes = runCommandCollect("agy", { "mcp", "list" }, env, remainingMs(), workspace)
   if mcpRes.code ~= 0 then
     local errText = trim(mcpRes.stderr)
     return {
@@ -2122,9 +2169,9 @@ local function openSession(_ctx, config, input, emit)
     and math.min(inputStartupMs, configStartupMs)
     or configStartupMs
 
-  local configShutdownMs = positiveTimeoutSec(cfg.shutdownTimeoutSec, DEFAULT_SHUTDOWN_TIMEOUT_SEC) * 1000
+  local configShutdownMs = nonNegativeTimeoutSec(cfg.shutdownTimeoutSec, DEFAULT_SHUTDOWN_TIMEOUT_SEC) * 1000
   local inputShutdownMs = tonumber(inp.shutdownTimeoutMs)
-  local shutdownTimeoutMs = (isFiniteNumber(inputShutdownMs) and inputShutdownMs > 0)
+  local shutdownTimeoutMs = (isFiniteNumber(inputShutdownMs) and inputShutdownMs >= 0)
     and inputShutdownMs
     or configShutdownMs
 
@@ -2238,6 +2285,16 @@ local function openSession(_ctx, config, input, emit)
 
     sess.model = firstNonEmpty(currentOption(configured, "model"), cfg.model)
     sess.started = true
+    local savedInput = {}
+    for k, v in pairs(inp) do
+      savedInput[k] = v
+    end
+    sess.openArgs = {
+      ctx = _ctx,
+      config = cfg,
+      input = savedInput,
+      emit = emit,
+    }
     sessions[localId] = sess
     sess:startInstructionWatcher(type(inp.workspace) == "string" and inp.workspace or "")
 
@@ -2270,16 +2327,125 @@ local function openSession(_ctx, config, input, emit)
   return result
 end
 
+local function reconcileSession(sessionId, input)
+  local inp = type(input) == "table" and input or {}
+  local turnId = isNonEmptyString(inp.turnId) and inp.turnId or nil
+  local sess = sessions[sessionId]
+  if not sess then
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "No Antigravity session owns this request",
+      reconcile = false,
+    }
+  end
+  local active = sess.activeTurn
+  if turnId ~= nil or (active ~= nil and not active.finished) then
+    if turnId ~= nil
+      and active ~= nil
+      and active.id == turnId
+      and not active.finished
+      and not sess.closed
+      and not sess.protocolFailed
+    then
+      return {
+        status = "confirmed",
+        sessionId = sess.localId,
+        providerSessionId = sess.providerSessionId,
+        providerThreadId = sess.providerSessionId,
+        recoveredTurn = true,
+      }
+    end
+    return {
+      status = "failed",
+      sessionId = sess.localId,
+      failureReason = "state_mismatch",
+      error = "Antigravity cannot recover an unconfirmed turn after disconnecting",
+      reconcile = false,
+    }
+  end
+  if sess.closed or sess.broken or sess.protocolFailed then
+    local saved = sess.openArgs
+    if not saved then
+      return {
+        status = "failed",
+        sessionId = sess.localId,
+        failureReason = "unavailable",
+        error = "No Antigravity session input available to reconcile",
+        reconcile = false,
+      }
+    end
+    local broken = sess.broken == true
+    local oldProviderId = sess.providerSessionId
+    closeSession(sessionId)
+    local reopenInput = {}
+    for k, v in pairs(saved.input) do
+      reopenInput[k] = v
+    end
+    reopenInput.sessionId = sessionId
+    if broken then
+      reopenInput.resumeSessionId = ""
+    elseif isNonEmptyString(oldProviderId) then
+      reopenInput.resumeSessionId = oldProviderId
+    end
+    local timeoutMs = tonumber(inp.timeoutMs)
+    if isFiniteNumber(timeoutMs) and timeoutMs > 0 then
+      reopenInput.startupTimeoutMs = timeoutMs
+    end
+    local ok, reopened = pcall(openSession, saved.ctx, saved.config, reopenInput, saved.emit)
+    if not ok then
+      return {
+        status = "failed",
+        sessionId = tostring(sessionId or ""),
+        failureReason = "unavailable",
+        error = errorToString(reopened),
+        reconcile = false,
+      }
+    end
+    local newProviderId = type(reopened) == "table" and reopened.providerThreadId or ""
+    return {
+      status = "confirmed",
+      sessionId = sessionId,
+      providerSessionId = newProviderId,
+      providerThreadId = newProviderId,
+      recoveredTurn = false,
+    }
+  end
+  return {
+    status = "confirmed",
+    sessionId = sess.localId,
+    providerSessionId = sess.providerSessionId,
+    providerThreadId = sess.providerSessionId,
+    recoveredTurn = false,
+  }
+end
+
 local function startTurn(sessionId, input)
   local sess = sessions[sessionId]
   if not sess or sess.closed then
-    error("antigravity: session " .. tostring(sessionId) .. " is not open", 0)
+    return {
+      status = "failed",
+      failureReason = "connection_lost",
+      error = "antigravity: session " .. tostring(sessionId) .. " is not open",
+      reconcile = true,
+    }
   end
   if sess.broken then
-    error("antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened", 0)
+    return {
+      status = "failed",
+      failureReason = "state_mismatch",
+      error = "antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened",
+      reconcile = false,
+    }
   end
   if sess.startingTurn or (sess.activeTurn and not sess.activeTurn.finished) then
-    error("antigravity: session " .. tostring(sessionId) .. " already owns an active turn", 0)
+    return {
+      status = "failed",
+      failureReason = "state_mismatch",
+      error = "antigravity: session " .. tostring(sessionId) .. " already owns an active turn",
+      reconcile = false,
+    }
   end
 
   sess.startingTurn = true
@@ -2303,19 +2469,35 @@ local function startTurn(sessionId, input)
           error = msg,
           failureReason = "execution",
         })
-        error(msg, 0)
+        return {
+          status = "failed",
+          failureReason = "execution",
+          error = msg,
+          reconcile = false,
+        }
       end
       prompt[#prompt + 1] = block
     end
 
     if sess.closed then
-      error("antigravity: session " .. tostring(sessionId) .. " is not open", 0)
+      return {
+        status = "failed",
+        failureReason = "connection_lost",
+        error = "antigravity: session " .. tostring(sessionId) .. " is not open",
+        reconcile = true,
+      }
     end
     if sess.broken then
-      error("antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened", 0)
+      return {
+        status = "failed",
+        failureReason = "state_mismatch",
+        error = "antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened",
+        reconcile = false,
+      }
     end
 
     turn = AcpTurn.new(sess, turnId)
+    turn.stepWatermark = state.readLastStepIndex(sess.providerSessionId, sess.profileRoot)
     sess.activeTurn = turn
     sess.startingTurn = false
 
@@ -2323,7 +2505,7 @@ local function startTurn(sessionId, input)
       sess:submitPrompt(turn, prompt)
     end)
     if not subOk then
-      sess.broken = true
+      sess.protocolFailed = true
       sess:emitSessionExpired({ reason = "process_exited", preserveThread = true })
       turn:finishFailed(errorToString(subErr), "connection_lost", true)
     else
@@ -2332,6 +2514,14 @@ local function startTurn(sessionId, input)
         sessionId = sessionId,
         turnId = turnId,
       })
+      if isNonEmptyString(sess.model) then
+        sess.emit({
+          type = "model_updated",
+          sessionId = sessionId,
+          turnId = turnId,
+          model = sess.model,
+        })
+      end
     end
     return turn:awaitDone()
   end)
@@ -2351,21 +2541,22 @@ end
 local function steerTurn(sessionId, turnId, inputText)
   local sess = sessions[sessionId]
   if not sess or sess.closed or sess.broken then
-    error("antigravity: session " .. tostring(sessionId) .. " is not open", 0)
+    return false
   end
   local turn = sess.activeTurn
   if not turn or turn.finished or turn.cancelRequested then
-    error("antigravity: session " .. tostring(sessionId) .. " has no active turn to steer", 0)
+    return false
   end
   if isNonEmptyString(turnId) and turn.id ~= turnId then
-    error("antigravity: turn " .. tostring(turnId) .. " is not the active turn", 0)
+    return false
   end
   if next(sess.incomingRequests) ~= nil or next(sess.pendingApprovals) ~= nil then
-    error("antigravity: cannot steer turn while an approval request is pending", 0)
+    return false
   end
-  sess:submitPrompt(turn, makeArray({
+  local ok = pcall(sess.submitPrompt, sess, turn, makeArray({
     { type = "text", text = tostring(inputText or "") },
   }))
+  return ok
 end
 
 local function cancelTurn(sessionId, turnId)
@@ -2411,7 +2602,7 @@ local function cancelTurn(sessionId, turnId)
   end
 end
 
-local function respondApproval(sessionId, requestId, decision)
+local function respondApproval(sessionId, requestId, decision, _reason)
   local sess = sessions[sessionId]
   if not sess then
     return
@@ -2468,12 +2659,12 @@ closeSession = function(sessionId)
     task.wakeup(tok, "cancelled")
   end
 
-  local totalTimeoutMs = (isFiniteNumber(sess.shutdownTimeoutMs) and sess.shutdownTimeoutMs > 0)
+  local totalTimeoutMs = (isFiniteNumber(sess.shutdownTimeoutMs) and sess.shutdownTimeoutMs >= 0)
     and sess.shutdownTimeoutMs
     or (DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000)
   local deadlineMs = nowMs() + totalTimeoutMs
 
-  if not sess.closed and isNonEmptyString(sess.providerSessionId) then
+  if totalTimeoutMs > 0 and not sess.closed and isNonEmptyString(sess.providerSessionId) then
     local closeRpcBudget = math.min(3000, math.max(1, deadlineMs - nowMs()))
     pcall(function()
       sess:request(
@@ -2492,7 +2683,7 @@ closeSession = function(sessionId)
     end
   end
 
-  if not sess.closed then
+  if totalTimeoutMs > 0 and not sess.closed then
     pcall(function()
       if type(sess.proc.signal) == "function" then
         sess.proc:signal("SIGTERM")
@@ -2514,6 +2705,7 @@ end
 return {
   inspect = inspect,
   openSession = openSession,
+  reconcileSession = reconcileSession,
   startTurn = startTurn,
   steerTurn = steerTurn,
   respondApproval = respondApproval,

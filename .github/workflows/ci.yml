@@ -19,7 +19,6 @@ jobs:
     uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
     with:
       ref: ${{ inputs.ref || github.sha }}
-      extra-test-dir: tests
       gateway-model-alias: gemini-3.8-flash
       setup-cli-script: |
         archive="$RUNNER_TEMP/cli_linux_x64.tar.gz"
