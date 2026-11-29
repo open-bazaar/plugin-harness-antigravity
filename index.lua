@@ -27,7 +27,7 @@ local DEFERRED_QUIET_MS = 500
 local POST_WORK_WAKE_GRACE_MS = 3000
 local DEFERRED_REPLY_TIMEOUT_MS = 900000
 local MCP_DISCOVERY_DELAY_MS = 2000
-local INSTRUCTION_WATCH_INTERVAL_MS = 5000
+local INSTRUCTION_WATCH_INTERVAL_MS = 250
 local DEFAULT_STARTUP_TIMEOUT_SEC = 60
 local DEFAULT_SHUTDOWN_TIMEOUT_SEC = 5
 
@@ -1874,7 +1874,7 @@ function AcpSession:_watchLoop()
       local nextSnap = statInstructionSnapshot(self._watchPaths)
       for p, prevVal in pairs(self._watchSnapshot) do
         if nextSnap[p] ~= prevVal then
-          self:emitSessionExpired()
+          self:emitSessionExpired({ reason = "instructions_changed", path = p, preserveThread = false })
           return
         end
       end
