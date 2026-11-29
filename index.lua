@@ -10,6 +10,8 @@ local crypto = require("bazaar.crypto")
 local secrets = require("bazaar.secrets")
 local okFs, fsMod = pcall(require, "bazaar.fs")
 local fs = (okFs and type(fsMod) == "table") and fsMod or nil
+local okAudit, auditMod = pcall(require, "bazaar.audit")
+local audit = (okAudit and type(auditMod) == "table" and type(auditMod.emit) == "function") and auditMod or nil
 
 local state = require("./state")
 
@@ -115,8 +117,40 @@ local function makeInvalidParamsError(message)
   }
 end
 
+local function makeTimeoutError(message)
+  return {
+    __kind = "TimeoutError",
+    message = tostring(message or ""),
+  }
+end
+
+local function makeDisconnectedError(message)
+  return {
+    __kind = "Disconnected",
+    message = tostring(message or ""),
+  }
+end
+
+local function makeOsError(message)
+  return {
+    __kind = "OSError",
+    message = tostring(message or ""),
+  }
+end
+
+local function makeProtocolError(message)
+  return {
+    __kind = "ProtocolError",
+    message = tostring(message or ""),
+  }
+end
+
 local function isFiniteNumber(v)
   return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function isInteger(v)
+  return type(v) == "number" and math.type(v) == "integer"
 end
 
 local function trim(s)
@@ -224,11 +258,146 @@ local function errorToString(err)
   return tostring(err)
 end
 
+-- 0.3 parity (runtime.py:1259-1273, F103): classify startup/reopen errors strictly into
+-- timeout / unavailable / execution (with numeric RpcError.code) / protocol.
+local function classifyOpenFailure(err)
+  local kind = type(err) == "table" and err.__kind or nil
+  local msg = errorToString(err)
+  if msg == "" then
+    msg = kind or "Antigravity error"
+  end
+  if kind == "TimeoutError" then
+    return { failureReason = "timeout", message = msg, code = nil }
+  end
+  if kind == "Disconnected" or kind == "OSError" then
+    return { failureReason = "unavailable", message = msg, code = nil }
+  end
+  if kind == "RpcError" then
+    return { failureReason = "execution", message = msg, code = err.code }
+  end
+  return { failureReason = "protocol", message = msg, code = nil }
+end
+
+-- 0.3 parity (transport.py:114-132, F96): strict JSON-RPC 2.0 Packet + Error validation.
+local function validatePacket(packet)
+  if not isPlainObject(packet) then
+    return false, "expected JSON-RPC 2.0 object"
+  end
+  if packet.jsonrpc ~= "2.0" then
+    return false, "expected jsonrpc == '2.0'"
+  end
+  if not isNull(packet.method) and type(packet.method) ~= "string" then
+    return false, "method must be a string"
+  end
+  if not isNull(packet.id) and not (isInteger(packet.id) or type(packet.id) == "string") then
+    return false, "id must be an integer or string"
+  end
+  if packet.params ~= nil and not isPlainObject(packet.params) then
+    return false, "params must be a JSON object"
+  end
+  if not isNull(packet.result) and not isPlainObject(packet.result) then
+    return false, "result must be a JSON object"
+  end
+  if not isNull(packet.error) then
+    if not isPlainObject(packet.error) then
+      return false, "error must be a JSON object"
+    end
+    if not isInteger(packet.error.code) then
+      return false, "error.code must be an integer"
+    end
+    if type(packet.error.message) ~= "string" then
+      return false, "error.message must be a string"
+    end
+  end
+  return true, nil
+end
+
+-- 0.3 parity (events.py:157-179, F114): structured tool detail for MCP, command, and other tools.
+local function buildToolDetail(record, name)
+  local arguments = record.rawInput
+  local output = record.rawOutput
+  if name == "call_mcp_tool" and isPlainObject(arguments) then
+    if type(arguments.ServerName) ~= "string"
+      or type(arguments.ToolName) ~= "string"
+      or arguments.Arguments == nil
+    then
+      error(makeProtocolError("Invalid Antigravity ACP call_mcp_tool rawInput: ServerName, ToolName, and Arguments are required"))
+    end
+    local detail = {
+      kind = "mcp",
+      server = arguments.ServerName,
+      tool = arguments.ToolName,
+      arguments = arguments.Arguments,
+    }
+    if type(output) == "string" then
+      detail.result = output
+    end
+    return detail
+  end
+  if record.kind == "execute" and isPlainObject(arguments) and type(arguments.CommandLine) == "string" then
+    local result = isPlainObject(output) and output or {}
+    local detail = {
+      kind = "command",
+      command = arguments.CommandLine,
+    }
+    if not isNull(arguments.Cwd) then
+      detail.cwd = arguments.Cwd
+    end
+    if not isNull(arguments.toolSummary) then
+      detail.description = arguments.toolSummary
+    end
+    if not isNull(result.exit_code) then
+      detail.exitCode = result.exit_code
+    end
+    if not isNull(result.output) then
+      detail.output = result.output
+    end
+    return detail
+  end
+  local detail = {
+    kind = "other",
+    name = name,
+  }
+  if not isNull(arguments) then
+    detail.input = arguments
+  end
+  if not isNull(output) then
+    detail.output = output
+  end
+  return detail
+end
+
 local function nowMs()
   if type(timers.nowMs) == "function" then
     return timers.nowMs()
   end
   return time.nowMs()
+end
+
+local function monotonicNs()
+  if type(time.monotonicNs) == "function" then
+    return time.monotonicNs()
+  end
+  return 0
+end
+
+local function generateUuid7()
+  local ms = time.nowMs()
+  local rnd = crypto.randomBytes(10)
+  local b1 = (ms >> 40) & 0xFF
+  local b2 = (ms >> 32) & 0xFF
+  local b3 = (ms >> 24) & 0xFF
+  local b4 = (ms >> 16) & 0xFF
+  local b5 = (ms >> 8) & 0xFF
+  local b6 = ms & 0xFF
+  local r1, r2, r3, r4, r5, r6, r7, r8, r9, r10 = string.byte(rnd, 1, 10)
+  local b7 = 0x70 | (r1 & 0x0F)
+  local b8 = r2
+  local b9 = 0x80 | (r3 & 0x3F)
+  return string.format(
+    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+    b1, b2, b3, b4, b5, b6, b7, b8, b9, r4, r5, r6, r7, r8, r9, r10
+  )
 end
 
 local function clampTimerDelayMs(ms)
@@ -254,22 +423,6 @@ local function cancelTimerSafe(timer)
     return
   end
   pcall(timer.cancel, timer)
-end
-
-local function positiveTimeoutSec(raw, fallbackSec)
-  local n = tonumber(raw)
-  if isFiniteNumber(n) and n > 0 then
-    return n
-  end
-  return fallbackSec
-end
-
-local function nonNegativeTimeoutSec(raw, fallbackSec)
-  local n = tonumber(raw)
-  if isFiniteNumber(n) and n >= 0 then
-    return n
-  end
-  return fallbackSec
 end
 
 local function resolveApiKey(config)
@@ -760,6 +913,8 @@ function AcpTurn.new(session, turnId)
   return setmetatable({
     session = session,
     id = turnId,
+    stepWatermark = nil,
+    transcriptWatermark = nil,
     tools = {}, -- toolCallId -> merged record
     subagentCalls = {}, -- set: callId -> true
     trailingError = nil,
@@ -838,52 +993,61 @@ function AcpTurn:handleUpdate(update)
     self.trailingError = nil
   end
 
-  if kind == "agent_message_chunk" then
+  if kind == "agent_message_chunk" or kind == "agent_thought_chunk" then
     local content = update.content
-    local text = (type(content) == "table" and content.type == "text" and not isNull(content.text))
-      and tostring(content.text)
-      or ""
-    if text ~= "" then
-      self.session.emit({
-        type = "content_delta",
-        sessionId = self.session.localId,
-        turnId = self.id,
-        text = text,
-      })
+    if not isPlainObject(content) or type(content.type) ~= "string" then
+      error(makeProtocolError("Invalid Antigravity ACP " .. tostring(kind) .. ": content object with type is required"))
     end
-  elseif kind == "agent_thought_chunk" then
-    local content = update.content
-    local text = (type(content) == "table" and content.type == "text" and not isNull(content.text))
-      and tostring(content.text)
-      or ""
-    if text ~= "" then
-      self.session.emit({
-        type = "thought_delta",
-        sessionId = self.session.localId,
-        turnId = self.id,
-        text = text,
-      })
-    end
-  elseif kind == "plan" then
-    if isArray(update.entries) then
-      local lines = {}
-      for _, e in ipairs(update.entries) do
-        if type(e) == "table" and isNonEmptyString(e.content) then
-          lines[#lines + 1] = e.content
+    if content.type == "text" then
+      if type(content.text) ~= "string" then
+        error(makeProtocolError("Invalid Antigravity ACP " .. tostring(kind) .. ": content.text string is required"))
+      end
+      if content.text ~= "" then
+        if kind == "agent_message_chunk" then
+          self.session.emit({
+            type = "content_delta",
+            sessionId = self.session.localId,
+            turnId = self.id,
+            text = content.text,
+            metadata = { kind = "agent_message" },
+          })
+        else
+          self.session.emit({
+            type = "thought_delta",
+            sessionId = self.session.localId,
+            turnId = self.id,
+            text = content.text,
+            metadata = { kind = "reasoning_text" },
+          })
         end
       end
-      local text = table.concat(lines, "\n")
-      if text ~= "" then
-        self.session.emit({
-          type = "thought_delta",
-          sessionId = self.session.localId,
-          turnId = self.id,
-          text = text,
-        })
-      end
     end
+  elseif kind == "plan" then
+    -- 0.3 parity (events.py:128-134, F114): distinguish PLAN from reasoning/thought_delta.
+    if not isArray(update.entries) then
+      error(makeProtocolError("Invalid Antigravity ACP plan update: entries must be an array"))
+    end
+    local lines = {}
+    for _, e in ipairs(update.entries) do
+      if not isPlainObject(e) or type(e.content) ~= "string" then
+        error(makeProtocolError("Invalid Antigravity ACP plan entry: content string is required"))
+      end
+      lines[#lines + 1] = e.content
+    end
+    local text = table.concat(lines, "\n")
+    self.session.emit({
+      type = "content_delta",
+      sessionId = self.session.localId,
+      turnId = self.id,
+      text = text,
+      metadata = { kind = "plan" },
+    })
   elseif kind == "tool_call" or kind == "tool_call_update" then
-    local callId = not isNull(update.toolCallId) and tostring(update.toolCallId) or ""
+    -- 0.3 parity (events.py:148, F96): require non-empty string toolCallId.
+    local callId = update.toolCallId
+    if type(callId) ~= "string" or callId == "" then
+      error(makeProtocolError("Invalid Antigravity ACP " .. tostring(kind) .. ": non-empty string toolCallId is required"))
+    end
     local prev = self.tools[callId]
     local isNew = (prev == nil)
     local merged = {}
@@ -899,7 +1063,7 @@ function AcpTurn:handleUpdate(update)
     end
     self.tools[callId] = merged
 
-    if callId ~= "" and isSubagentLaunch(merged) then
+    if isSubagentLaunch(merged) then
       self.subagentCalls[callId] = true
       self.session.subagentCalls[callId] = true
     end
@@ -910,6 +1074,7 @@ function AcpTurn:handleUpdate(update)
       type(merged.kind) == "string" and merged.kind or "",
       "tool"
     )
+    local detail = buildToolDetail(merged, name)
     if isNew then
       self.session.emit({
         type = "tool_started",
@@ -917,6 +1082,8 @@ function AcpTurn:handleUpdate(update)
         turnId = self.id,
         toolName = name,
         toolCallId = callId,
+        details = detail,
+        metadata = { detail = detail },
       })
     end
     if update.status == "completed" or update.status == "failed" then
@@ -932,6 +1099,8 @@ function AcpTurn:handleUpdate(update)
           toolName = name,
           toolCallId = callId,
           error = errMsg,
+          details = detail,
+          metadata = { detail = detail },
         })
       else
         self.session.emit({
@@ -940,12 +1109,22 @@ function AcpTurn:handleUpdate(update)
           turnId = self.id,
           toolName = name,
           toolCallId = callId,
+          details = detail,
+          metadata = { detail = detail },
         })
       end
     end
   elseif kind == "usage_update" then
-    if isFiniteNumber(update.size) then
+    if update.size == nil then
+      error(makeProtocolError("Invalid Antigravity ACP usage_update: size is required"))
+    end
+    if not isNull(update.size) then
+      if not isFiniteNumber(update.size) then
+        error(makeProtocolError("Invalid Antigravity ACP usage_update: size must be a number or null"))
+      end
       self.session.usage.contextWindow = update.size
+    else
+      self.session.usage.contextWindow = nil
     end
     self.session.emit({
       type = "usage_updated",
@@ -1026,7 +1205,7 @@ function AcpTurn:handlePromptReply(rpcId, packet)
   self.pending[rpcId] = nil
   self.replies[rpcId] = packet
 
-  if type(packet) == "table" and type(packet.result) == "table" and isPlainObject(packet.result.usage) then
+  if type(packet) == "table" and isPlainObject(packet.result) and isPlainObject(packet.result.usage) then
     local usagePayload = self.session.usage:account(packet.result.usage)
     self.session.emit({
       type = "usage_updated",
@@ -1051,22 +1230,23 @@ function AcpTurn:handlePromptReply(rpcId, packet)
   for i = #keys, 1, -1 do
     local k = keys[i]
     local rep = self.replies[k]
-    if k == first or not (type(rep) == "table" and type(rep.error) == "table" and rep.error.code == -32602) then
+    if k == first or not (type(rep) == "table" and isPlainObject(rep.error) and rep.error.code == -32602) then
       final = rep
       break
     end
   end
 
-  if type(final) == "table" and type(final.error) == "table" then
+  -- 0.3 parity (runtime.py:587-594, F103): propagate native numeric JSON-RPC error code.
+  if type(final) == "table" and isPlainObject(final.error) then
     local msg = firstNonEmpty(
       type(final.error.message) == "string" and final.error.message or "",
       "ACP error " .. tostring(final.error.code)
     )
-    self:finishFailed(msg, "execution", false)
+    self:finishFailed(msg, "execution", false, final.error.code)
     return
   end
 
-  local reason = (type(final) == "table" and type(final.result) == "table") and final.result.stopReason or nil
+  local reason = (type(final) == "table" and isPlainObject(final.result)) and final.result.stopReason or nil
   if reason == "end_turn" or reason == "refusal" then
     self.promptSettled = true
     self.settledReason = reason
@@ -1078,8 +1258,9 @@ function AcpTurn:handlePromptReply(rpcId, packet)
     self:finishCancelled()
     return
   end
+  -- 0.3 parity (runtime.py:650-659, F103): propagate max_tokens/max_turn_requests stop-reason code.
   if reason == "max_tokens" or reason == "max_turn_requests" then
-    self:finishFailed("Antigravity stopped the turn with " .. tostring(reason), "execution", false)
+    self:finishFailed("Antigravity stopped the turn with " .. tostring(reason), "execution", false, reason)
     return
   end
   local encodedReason = reason == nil and "undefined" or json.encode(reason)
@@ -1094,6 +1275,8 @@ function AcpTurn:_stillSettling(gen)
   return (not self.finished)
     and (not self.cancelRequested)
     and (not self.session.closed)
+    and (not self.session.protocolFailed)
+    and (self.session.activeTurn == self)
     and self.promptSettled
     and (next(self.pending) == nil)
     and (self._settleGen == gen)
@@ -1137,11 +1320,16 @@ function AcpTurn:_runSettleLoop(gen)
   end
 
   local function readHiddenTurnError(profileRoot)
-    local stepErr = state.readStepError(self.session.providerSessionId, self.stepWatermark, profileRoot)
+    -- 0.3 parity (F112/F113): SQLite steps table is authoritative when readable; only fall back
+    -- to strictly per-turn watermarked transcript entries if SQLite could not be read.
+    local stepErr, dbChecked = state.readStepError(self.session.providerSessionId, self.stepWatermark, profileRoot)
     if stepErr then
       return stepErr
     end
-    return state.readLastTranscriptError(self.session.providerSessionId, profileRoot)
+    if dbChecked then
+      return nil
+    end
+    return state.readLastTranscriptError(self.session.providerSessionId, self.transcriptWatermark, profileRoot)
   end
 
   local function settleStep()
@@ -1179,17 +1367,21 @@ function AcpTurn:_runSettleLoop(gen)
       return true
     end
 
+    -- 0.3 parity (runtime.py:443-451, F111 & F115): ALWAYS check SQLite step_type=17 hidden error
+    -- BEFORE letting pending_reply / _postSettleReplyOpen delay failure by up to 900000 ms,
+    -- and re-check _stillSettling immediately after the async disk read.
+    local hiddenErr = readHiddenTurnError(profileRoot)
+    if not self:_stillSettling(gen) then
+      return false
+    end
+    if hiddenErr then
+      finishClassifiedError(hiddenErr)
+      return false
+    end
+
     if reason == "refusal" then
-      if self.trailingError ~= nil then
-        finishClassifiedError(state.classifyErrorText(self.trailingError, false))
-        return false
-      end
-      local hiddenErr = readHiddenTurnError(profileRoot)
-      if hiddenErr then
-        finishClassifiedError(hiddenErr)
-        return false
-      end
-      finishClassifiedError(state.classifyErrorText("Antigravity stopped the turn with refusal", false))
+      local msg = self.trailingError or "Antigravity stopped the turn with refusal"
+      self:finishFailed(msg, "execution", false, "refusal")
       return false
     end
 
@@ -1199,7 +1391,7 @@ function AcpTurn:_runSettleLoop(gen)
         self:_waitOrWake(self._quietDeadlineMs - now)
         return true
       end
-      finishClassifiedError(state.classifyErrorText(self.trailingError, false))
+      self:finishFailed(self.trailingError, "execution", false)
       return false
     end
 
@@ -1219,9 +1411,12 @@ function AcpTurn:_runSettleLoop(gen)
         self:_waitOrWake(math.min(DEFERRED_POLL_MS, remaining))
         return true
       end
-      local hiddenErr = readHiddenTurnError(profileRoot)
-      if hiddenErr then
-        finishClassifiedError(hiddenErr)
+      local finalErr = readHiddenTurnError(profileRoot)
+      if not self:_stillSettling(gen) then
+        return false
+      end
+      if finalErr then
+        finishClassifiedError(finalErr)
         return false
       end
       self:finishCompleted()
@@ -1250,11 +1445,6 @@ function AcpTurn:_runSettleLoop(gen)
 
     if self._woken then
       return true
-    end
-    local hiddenErr = readHiddenTurnError(profileRoot)
-    if hiddenErr then
-      finishClassifiedError(hiddenErr)
-      return false
     end
     self:finishCompleted()
     return false
@@ -1376,16 +1566,22 @@ function AcpTurn:finishFailed(message, failureReason, reconcile, code)
     failureReason = failureReason or "execution",
     reconcile = reconcile == true,
   }
-  if isNonEmptyString(code) then
-    ev.code = code
-  end
-  self.session.emit(ev)
-  self:_resolveDone(true, {
+  local done = {
     status = "failed",
     failureReason = failureReason or "execution",
     error = errText,
     reconcile = reconcile == true,
-  })
+  }
+  if type(code) == "number" then
+    ev.code = tostring(code)
+    ev.metadata = { code = code }
+    done.code = code
+  elseif isNonEmptyString(code) then
+    ev.code = code
+    done.code = code
+  end
+  self.session.emit(ev)
+  self:_resolveDone(true, done)
 end
 
 -- ---------- AcpSession ----------
@@ -1422,6 +1618,11 @@ function AcpSession.new(localId, proc, emit, shutdownTimeoutMs, profileRoot, env
     env = env,
     model = "",
     seq = 0,
+    sourceId = generateUuid7(),
+    sourceSeq = 0,
+    _sourceClosedEmitted = false,
+    _stderrDone = false,
+    _stderrWaitToken = nil,
     usage = UsageAccumulator.new(),
     pendingRpc = {}, -- id -> { settled, ok, val, token }
     incomingRequests = {}, -- packet.id -> { cancelled, requestId }
@@ -1445,6 +1646,96 @@ end
 function AcpSession:nextRequestId()
   self.seq = self.seq + 1
   return self.seq
+end
+
+function AcpSession:auditContext()
+  local ctx = {
+    harness = "antigravity",
+    session_id = self.localId,
+    sessionId = self.localId,
+  }
+  if isNonEmptyString(self.providerSessionId) then
+    ctx.provider_session_id = self.providerSessionId
+    ctx.providerSessionId = self.providerSessionId
+  end
+  if self.activeTurn and not self.activeTurn.finished and isNonEmptyString(self.activeTurn.id) then
+    ctx.turn_id = self.activeTurn.id
+    ctx.turnId = self.activeTurn.id
+  end
+  return ctx
+end
+
+-- 0.3 parity (source.py + transport.py:256,281,339,348, F94): native protocol audit stream.
+function AcpSession:auditPacket(data, direction)
+  local ts = time.nowMs()
+  local mono = monotonicNs()
+  self.sourceSeq = self.sourceSeq + 1
+  if not audit then
+    return
+  end
+  pcall(audit.emit, "harness.source." .. direction, {
+    provider = "antigravity",
+    source_id = self.sourceId,
+    sequence = self.sourceSeq,
+    direction = direction,
+    data = data,
+    occurred_at_ms = ts,
+    monotonic_ns = mono,
+  }, {
+    occurredAtMs = ts,
+    monotonicNs = mono,
+    context = self:auditContext(),
+  })
+end
+
+function AcpSession:auditStderr(data)
+  if not audit then
+    return
+  end
+  local ts = time.nowMs()
+  local mono = monotonicNs()
+  pcall(audit.emit, "harness.source.stderr", {
+    provider = "antigravity",
+    source_id = self.sourceId,
+    data = data,
+  }, {
+    occurredAtMs = ts,
+    monotonicNs = mono,
+    context = self:auditContext(),
+  })
+end
+
+function AcpSession:auditClose(returncode)
+  if self._sourceClosedEmitted then
+    return
+  end
+  self._sourceClosedEmitted = true
+  if not audit then
+    return
+  end
+  local ts = time.nowMs()
+  local mono = monotonicNs()
+  local payload = {
+    provider = "antigravity",
+    source_id = self.sourceId,
+    sequence = self.sourceSeq,
+  }
+  if type(returncode) == "number" then
+    payload.returncode = returncode
+  end
+  pcall(audit.emit, "harness.source.closed", payload, {
+    occurredAtMs = ts,
+    monotonicNs = mono,
+    context = self:auditContext(),
+  })
+end
+
+-- 0.3 parity (runtime.py:827-849, transport.py:380-402, F105): snapshot descendant PIDs
+-- before session/close, closeStdin, or force-kill cleanup.
+function AcpSession:snapshotChildrenSafe()
+  if self.proc and type(self.proc.snapshotChildren) == "function" then
+    pcall(self.proc.snapshotChildren, self.proc)
+  end
 end
 
 function AcpSession:emitSessionExpired(metadata)
@@ -1520,6 +1811,14 @@ function AcpSession:startReaders()
       self:processStdoutLine(line)
     end
     local wok, exitInfo = pcall(proc.wait, proc)
+    if not self._stderrDone then
+      local tok = {}
+      self._stderrWaitToken = tok
+      pcall(task.wait, tok, 1000)
+      if self._stderrWaitToken == tok then
+        self._stderrWaitToken = nil
+      end
+    end
     self:onExit(wok and exitInfo or { code = -1, error = errorToString(exitInfo) })
   end)
 
@@ -1529,10 +1828,18 @@ function AcpSession:startReaders()
       if not ok or line == nil then
         break
       end
-      local trimmed = trim(line)
+      local rawData = tostring(line):gsub("\r$", "")
+      self:auditStderr(rawData)
+      local trimmed = trim(rawData)
       if trimmed ~= "" then
         log.debug("agy acp stderr", { text = trimmed:sub(1, 500) })
       end
+    end
+    self._stderrDone = true
+    local tok = self._stderrWaitToken
+    if tok ~= nil then
+      self._stderrWaitToken = nil
+      task.wakeup(tok, true)
     end
   end)
 end
@@ -1576,31 +1883,37 @@ function AcpSession:_watchLoop()
 end
 
 function AcpSession:processStdoutLine(rawLine)
-  local line = trim(tostring(rawLine or ""):gsub("\r$", ""))
-  if line == "" then
+  local rawData = tostring(rawLine or ""):gsub("\r$", "")
+  if rawData == "" and self.closing then
     return
   end
-  local ok, packet = pcall(json.decode, line)
+  -- Emit raw received line to native protocol audit stream BEFORE parsing or projection (F94).
+  self:auditPacket(rawData, "received")
+  local ok, packet = pcall(json.decode, rawData)
   if not ok then
     if not self.closing then
       self:handleProtocolError("Invalid Antigravity ACP JSON: " .. errorToString(packet))
     end
     return
   end
-  if not isPlainObject(packet) or packet.jsonrpc ~= "2.0" then
+  local valid, reason = validatePacket(packet)
+  if not valid then
     if not self.closing then
-      self:handleProtocolError("Invalid Antigravity ACP message: expected JSON-RPC 2.0 object")
+      self:handleProtocolError("Invalid Antigravity ACP message: " .. tostring(reason))
     end
     return
   end
-  self:handlePacket(packet)
+  local hok, herr = pcall(self.handlePacket, self, packet)
+  if not hok and not self.closing then
+    self:handleProtocolError("Invalid Antigravity ACP message: " .. errorToString(herr))
+  end
 end
 
-function AcpSession:cancelAllPendingWaiters(errMessage)
+function AcpSession:cancelAllPendingWaiters(errObj)
   local pendingRpc = self.pendingRpc
   self.pendingRpc = {}
   for _, entry in pairs(pendingRpc) do
-    settlePendingRpc(entry, false, errMessage)
+    settlePendingRpc(entry, false, errObj)
   end
 
   local incoming = self.incomingRequests
@@ -1624,12 +1937,13 @@ function AcpSession:handleProtocolError(message)
   self.broken = true
   self:stopWatcher()
 
-  self:cancelAllPendingWaiters(message)
+  self:cancelAllPendingWaiters(makeProtocolError(message))
 
   self:emitSessionExpired({ reason = "process_exited", preserveThread = true })
   if self.activeTurn and not self.activeTurn.finished then
     self.activeTurn:finishFailed(message, "protocol", true)
   end
+  self:snapshotChildrenSafe()
   pcall(self.proc.kill, self.proc)
 end
 
@@ -1640,13 +1954,15 @@ function AcpSession:onExit(info)
   self.closed = true
   self:stopWatcher()
 
-  local code = (type(info) == "table" and info.code ~= nil) and info.code or -1
+  local returncode = (type(info) == "table" and type(info.code) == "number") and info.code or nil
+  local code = returncode ~= nil and returncode or -1
   local signal = (type(info) == "table" and isNonEmptyString(info.signal)) and info.signal or nil
   local errMsg = "agy acp exited (code=" .. tostring(code)
     .. (signal and (", signal=" .. signal) or "")
     .. ")"
 
-  self:cancelAllPendingWaiters(errMsg)
+  self:auditClose(returncode)
+  self:cancelAllPendingWaiters(self.protocolFailed and makeProtocolError(errMsg) or makeDisconnectedError(errMsg))
 
   if not self.closing then
     self.broken = true
@@ -1663,14 +1979,18 @@ end
 
 function AcpSession:sendPacket(obj)
   if self.closed or self.protocolFailed then
-    error("The Antigravity ACP process is unavailable", 0)
+    error(makeDisconnectedError("The Antigravity ACP process is unavailable"), 0)
   end
   local packet = { jsonrpc = "2.0" }
   for k, v in pairs(obj) do
     packet[k] = v
   end
-  local line = json.encode(packet) .. "\n"
-  self.proc:writeStdin(line)
+  local data = json.encode(packet)
+  self:auditPacket(data, "sent")
+  local wok, werr = pcall(self.proc.writeStdin, self.proc, data .. "\n")
+  if not wok then
+    error(makeDisconnectedError("The Antigravity ACP input pipe closed: " .. errorToString(werr)), 0)
+  end
 end
 
 function AcpSession:request(method, params, timeoutMs)
@@ -1691,7 +2011,7 @@ function AcpSession:request(method, params, timeoutMs)
     if self.pendingRpc[id] == entry then
       self.pendingRpc[id] = nil
     end
-    error(errorToString(sendErr), 0)
+    error(sendErr, 0)
   end
 
   if not entry.settled then
@@ -1714,7 +2034,7 @@ function AcpSession:request(method, params, timeoutMs)
     if not wok then
       entry.settled = true
       if wres == "timeout" then
-        error("ACP request " .. tostring(method) .. " timed out", 0)
+        error(makeTimeoutError("ACP request " .. tostring(method) .. " timed out"), 0)
       end
       error(wres, 0)
     end
@@ -1760,8 +2080,12 @@ function AcpSession:handlePacket(packet)
 
   -- 2. Server-initiated request cancellation notification.
   if packet.method == "$/cancel_request" then
-    local reqId = type(packet.params) == "table" and packet.params.requestId or nil
-    local reqState = not isNull(reqId) and self.incomingRequests[reqId] or nil
+    local params = packet.params or {}
+    local reqId = params.requestId
+    if isNull(reqId) then
+      error(makeProtocolError("$/cancel_request requires requestId"))
+    end
+    local reqState = self.incomingRequests[reqId]
     if reqState then
       reqState.cancelled = true
       self.incomingRequests[reqId] = nil
@@ -1787,38 +2111,43 @@ function AcpSession:handlePacket(packet)
 
   -- 3. Response to an outgoing JSON-RPC request (control RPC or active turn prompt RPC).
   if isNull(packet.method) and not isNull(packet.id) then
-    local entry = self.pendingRpc[packet.id]
-    if entry then
-      self.pendingRpc[packet.id] = nil
-      if type(packet.error) == "table" then
-        local msg = firstNonEmpty(
-          type(packet.error.message) == "string" and packet.error.message or "",
-          "ACP error " .. tostring(packet.error.code)
-        )
-        settlePendingRpc(entry, false, msg)
-      else
-        if isNull(packet.result) or packet.result == false then
-          settlePendingRpc(entry, true, {})
+    if isInteger(packet.id) then
+      local entry = self.pendingRpc[packet.id]
+      if entry then
+        self.pendingRpc[packet.id] = nil
+        if not isNull(packet.error) then
+          local msg = firstNonEmpty(
+            type(packet.error.message) == "string" and packet.error.message or "",
+            "ACP error " .. tostring(packet.error.code)
+          )
+          -- 0.3 parity (F103): preserve structured RpcError with numeric code.
+          settlePendingRpc(entry, false, makeRpcError(msg, packet.error.code))
         else
-          settlePendingRpc(entry, true, packet.result)
+          -- 0.3 parity (F96): result was already validated as nil/null or plain object.
+          local resVal = isNull(packet.result) and {} or packet.result
+          settlePendingRpc(entry, true, resVal)
         end
+        return
       end
-      return
-    end
-    if self.activeTurn and not self.activeTurn.finished and self.activeTurn.pending[packet.id] then
-      self.activeTurn:handlePromptReply(packet.id, packet)
+      if self.activeTurn and not self.activeTurn.finished and self.activeTurn.pending[packet.id] then
+        self.activeTurn:handlePromptReply(packet.id, packet)
+      end
     end
     return
   end
 
   -- 4. Session update notification.
   if packet.method == "session/update" then
-    if not isPlainObject(packet.params) or packet.params.sessionId ~= self.providerSessionId then
+    local params = packet.params or {}
+    if isNull(params.sessionId) then
+      error(makeProtocolError("session/update requires sessionId"))
+    end
+    if params.sessionId ~= self.providerSessionId then
       return
     end
-    local update = packet.params.update
+    local update = params.update
     if not isPlainObject(update) or type(update.sessionUpdate) ~= "string" then
-      return
+      error(makeProtocolError("session/update requires update object with string sessionUpdate"))
     end
     if update.sessionUpdate == "config_option_update" then
       local model = currentOption(update, "model")
@@ -2020,15 +2349,18 @@ end
 local function sleepSessionWithinDeadline(sess, ms, deadlineMs)
   local remaining = deadlineMs - nowMs()
   if remaining <= 0 then
-    error("Antigravity startup timed out", 0)
+    error(makeTimeoutError("Antigravity startup timed out"), 0)
   end
   local waitMs = math.min(ms, remaining)
   sess:waitClosed(waitMs)
-  if sess.closed or sess.protocolFailed then
-    error("Antigravity ACP exited during startup", 0)
+  if sess.protocolFailed then
+    error(makeProtocolError("Antigravity ACP protocol failed during startup"), 0)
+  end
+  if sess.closed then
+    error(makeDisconnectedError("Antigravity ACP exited during startup"), 0)
   end
   if nowMs() >= deadlineMs then
-    error("Antigravity startup timed out", 0)
+    error(makeTimeoutError("Antigravity startup timed out"), 0)
   end
 end
 
@@ -2045,7 +2377,7 @@ local function inspect(ctx, config)
     env.GEMINI_API_KEY = apiKey
   end
 
-  local totalTimeoutMs = positiveTimeoutSec(cfg.startupTimeoutSec, DEFAULT_STARTUP_TIMEOUT_SEC) * 1000
+  local totalTimeoutMs = DEFAULT_STARTUP_TIMEOUT_SEC * 1000
   local deadlineMs = nowMs() + totalTimeoutMs
   local function remainingMs()
     return math.max(1, deadlineMs - nowMs())
@@ -2089,13 +2421,12 @@ local function inspect(ctx, config)
       error = errText ~= "" and errText or ("agy models exited with code " .. tostring(modelsRes.code)),
     }
   end
-  local models = state.parseModelsOutput(modelsRes.stdout)
 
   if nowMs() >= deadlineMs then
     return {
       available = true,
       version = version,
-      models = models,
+      models = makeArray({}),
       skills = makeArray({}),
       mcpServers = makeArray({}),
       error = "agy inspect timed out",
@@ -2108,25 +2439,28 @@ local function inspect(ctx, config)
     return {
       available = true,
       version = version,
-      models = models,
+      models = makeArray({}),
       skills = makeArray({}),
       mcpServers = makeArray({}),
       error = errText ~= "" and errText or ("agy mcp list exited with code " .. tostring(mcpRes.code)),
     }
   end
 
+  -- 0.3 parity (inspection.py:55-63,96-101, F96): fail inspection when MCP cache reading or
+  -- JSON decoding fails instead of returning a partial success list.
   local okMcp, mcpServers = pcall(state.readMcpServers, mcpRes.stdout)
   if not okMcp then
     return {
       available = true,
       version = version,
-      models = models,
+      models = makeArray({}),
       skills = makeArray({}),
       mcpServers = makeArray({}),
       error = errorToString(mcpServers),
     }
   end
 
+  local models = state.parseModelsOutput(modelsRes.stdout)
   return {
     available = true,
     version = version,
@@ -2164,38 +2498,42 @@ local function openSession(_ctx, config, input, emit)
     closeSession(localId)
   end
 
-  local configStartupMs = positiveTimeoutSec(cfg.startupTimeoutSec, DEFAULT_STARTUP_TIMEOUT_SEC) * 1000
   local inputStartupMs = tonumber(inp.startupTimeoutMs)
   local startupTimeoutMs = (isFiniteNumber(inputStartupMs) and inputStartupMs > 0)
-    and math.min(inputStartupMs, configStartupMs)
-    or configStartupMs
+    and math.min(inputStartupMs, DEFAULT_STARTUP_TIMEOUT_SEC * 1000)
+    or (DEFAULT_STARTUP_TIMEOUT_SEC * 1000)
 
-  local configShutdownMs = nonNegativeTimeoutSec(cfg.shutdownTimeoutSec, DEFAULT_SHUTDOWN_TIMEOUT_SEC) * 1000
   local inputShutdownMs = tonumber(inp.shutdownTimeoutMs)
   local shutdownTimeoutMs = (isFiniteNumber(inputShutdownMs) and inputShutdownMs >= 0)
     and inputShutdownMs
-    or configShutdownMs
+    or (DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000)
 
   local deadlineMs = nowMs() + startupTimeoutMs
   local function remainingStartupMs()
     local rem = deadlineMs - nowMs()
     if rem <= 0 then
-      error("Antigravity startup timed out", 0)
+      error(makeTimeoutError("Antigravity startup timed out"), 0)
     end
     return rem
   end
 
-  local proc = process.spawn({
-    command = "agy",
-    args = args,
-    cwd = type(inp.workspace) == "string" and inp.workspace or "",
-    env = env,
-  })
-  local profileRoot = state.resolveProfileRoot(env)
-  local sess = AcpSession.new(localId, proc, emit, shutdownTimeoutMs, profileRoot, env)
-  sess:startReaders()
-
+  local sess = nil
+  local proc = nil
   local ok, result = pcall(function()
+    local spawnOk, spawned = pcall(process.spawn, {
+      command = "agy",
+      args = args,
+      cwd = type(inp.workspace) == "string" and inp.workspace or "",
+      env = env,
+    })
+    if not spawnOk then
+      error(makeOsError(errorToString(spawned)), 0)
+    end
+    proc = spawned
+    local profileRoot = state.resolveProfileRoot(env)
+    sess = AcpSession.new(localId, proc, emit, shutdownTimeoutMs, profileRoot, env)
+    sess:startReaders()
+
     local initRes = sess:request(
       "initialize",
       {
@@ -2206,7 +2544,7 @@ local function openSession(_ctx, config, input, emit)
       remainingStartupMs()
     )
     if type(initRes) ~= "table" or initRes.protocolVersion ~= 1 then
-      error("Unsupported Antigravity ACP version: " .. tostring(type(initRes) == "table" and initRes.protocolVersion or nil), 0)
+      error(makeProtocolError("Unsupported Antigravity ACP version: " .. tostring(type(initRes) == "table" and initRes.protocolVersion or nil)), 0)
     end
 
     local params = {
@@ -2234,7 +2572,7 @@ local function openSession(_ctx, config, input, emit)
       local sp = ag and type(ag.systemPrompt) == "table" and ag.systemPrompt or nil
       local canAppend = sp and sp.append == true
       if not canAppend then
-        error("Antigravity cannot append BCN session instructions", 0)
+        error(makeProtocolError("Antigravity cannot append BCN session instructions"), 0)
       end
       params._meta = {
         antigravity = {
@@ -2246,12 +2584,12 @@ local function openSession(_ctx, config, input, emit)
     local configured
     if isNonEmptyString(inp.resumeSessionId) then
       params.sessionId = inp.resumeSessionId
-      configured = sess:request("session/resume", params, remainingStartupMs())
       sess.providerSessionId = inp.resumeSessionId
+      configured = sess:request("session/resume", params, remainingStartupMs())
     else
       configured = sess:request("session/new", params, remainingStartupMs())
       if not (type(configured) == "table" and isNonEmptyString(configured.sessionId)) then
-        error("Antigravity session/new did not return a sessionId", 0)
+        error(makeProtocolError("Antigravity session/new did not return a sessionId"), 0)
       end
       sess.providerSessionId = configured.sessionId
       -- agy discovers globally configured MCP tools after session/new.
@@ -2275,13 +2613,16 @@ local function openSession(_ctx, config, input, emit)
           remainingStartupMs()
         )
         if currentOption(configured, key) ~= val then
-          error("Antigravity did not select " .. key .. "=" .. val, 0)
+          error(makeProtocolError("Antigravity did not select " .. key .. "=" .. val), 0)
         end
       end
     end
 
-    if sess.closed or sess.protocolFailed then
-      error("Antigravity ACP exited during startup", 0)
+    if sess.protocolFailed then
+      error(makeProtocolError("Antigravity ACP protocol failed during startup"), 0)
+    end
+    if sess.closed then
+      error(makeDisconnectedError("Antigravity ACP exited during startup"), 0)
     end
 
     sess.model = firstNonEmpty(currentOption(configured, "model"), cfg.model)
@@ -2318,12 +2659,33 @@ local function openSession(_ctx, config, input, emit)
   end)
 
   if not ok then
-    sess.closing = true
-    sess:stopWatcher()
-    pcall(proc.closeStdin, proc)
-    pcall(proc.kill, proc)
-    sess:waitClosed(1000)
-    error(result, 0)
+    if sess then
+      sess.closing = true
+      sess:stopWatcher()
+      sess:snapshotChildrenSafe()
+      if proc then
+        pcall(proc.closeStdin, proc)
+        pcall(proc.kill, proc)
+      end
+      sess:waitClosed(1000)
+    elseif proc then
+      pcall(proc.closeStdin, proc)
+      pcall(proc.kill, proc)
+    end
+    -- 0.3 parity (runtime.py:1259-1273, F103): return structured failure preserving
+    -- timeout/unavailable/execution/protocol classification and numeric RpcError.code.
+    local classified = classifyOpenFailure(result)
+    local failed = {
+      status = "failed",
+      sessionId = localId,
+      failureReason = classified.failureReason,
+      error = classified.message,
+      reconcile = false,
+    }
+    if classified.code ~= nil then
+      failed.code = classified.code
+    end
+    return failed
   end
   return result
 end
@@ -2379,6 +2741,7 @@ local function reconcileSession(sessionId, input)
     end
     local corrupted = sess.sessionCorrupted == true
     local oldProviderId = sess.providerSessionId
+    local oldUsage = sess.usage
     closeSession(sessionId)
     local reopenInput = {}
     for k, v in pairs(saved.input) do
@@ -2396,13 +2759,34 @@ local function reconcileSession(sessionId, input)
     end
     local ok, reopened = pcall(openSession, saved.ctx, saved.config, reopenInput, saved.emit)
     if not ok then
-      return {
+      local classified = classifyOpenFailure(reopened)
+      local failed = {
         status = "failed",
         sessionId = tostring(sessionId or ""),
-        failureReason = "unavailable",
-        error = errorToString(reopened),
+        failureReason = classified.failureReason,
+        error = classified.message,
         reconcile = false,
       }
+      if classified.code ~= nil then
+        failed.code = classified.code
+      end
+      return failed
+    end
+    if type(reopened) == "table" and reopened.status == "failed" then
+      local failed = {
+        status = "failed",
+        sessionId = tostring(sessionId or ""),
+        failureReason = reopened.failureReason or "unavailable",
+        error = reopened.error or "",
+        reconcile = false,
+      }
+      if reopened.code ~= nil then
+        failed.code = reopened.code
+      end
+      return failed
+    end
+    if not corrupted and sessions[sessionId] and oldUsage then
+      sessions[sessionId].usage = oldUsage
     end
     local newProviderId = type(reopened) == "table" and reopened.providerThreadId or ""
     return {
@@ -2514,7 +2898,37 @@ local function startTurn(sessionId, input)
     end
 
     turn = AcpTurn.new(sess, turnId)
+    -- 0.3 parity (runtime.py:384-392, F112): record both SQLite step watermark and
+    -- transcript byte/step watermark at turn start before submitting the prompt.
     turn.stepWatermark = state.readLastStepIndex(sess.providerSessionId, sess.profileRoot)
+    turn.transcriptWatermark = state.readTranscriptWatermark(sess.providerSessionId, sess.profileRoot)
+
+    -- Re-check session liveness after async disk watermark reads.
+    if sess.closed then
+      return {
+        status = "failed",
+        failureReason = "connection_lost",
+        error = "antigravity: session " .. tostring(sessionId) .. " is not open",
+        reconcile = true,
+      }
+    end
+    if sess.sessionCorrupted then
+      return {
+        status = "failed",
+        failureReason = "state_mismatch",
+        error = "antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened",
+        reconcile = false,
+      }
+    end
+    if sess.broken or sess.protocolFailed then
+      return {
+        status = "failed",
+        failureReason = "connection_lost",
+        error = "antigravity: session " .. tostring(sessionId) .. " is disconnected",
+        reconcile = true,
+      }
+    end
+
     sess.activeTurn = turn
     sess.startingTurn = false
 
@@ -2681,6 +3095,13 @@ closeSession = function(sessionId)
     or (DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000)
   local deadlineMs = nowMs() + totalTimeoutMs
 
+  -- 0.3 parity (runtime.py:827-849, F105): capture descendant PIDs BEFORE session/close
+  -- and BEFORE closeStdin so detached children remain trackable for teardown even after
+  -- the root process exits or with zero shutdown budget.
+  if not sess.closed then
+    sess:snapshotChildrenSafe()
+  end
+
   if totalTimeoutMs > 0 and not sess.closed and isNonEmptyString(sess.providerSessionId) then
     local closeRpcBudget = math.min(3000, math.max(1, deadlineMs - nowMs()))
     pcall(function()
@@ -2693,6 +3114,8 @@ closeSession = function(sessionId)
   end
 
   if not sess.closed then
+    -- 0.3 parity (transport.py:380-402, F105): capture children again before closing stdin.
+    sess:snapshotChildrenSafe()
     pcall(sess.proc.closeStdin, sess.proc)
     local remainingAfterClose = deadlineMs - nowMs()
     if remainingAfterClose > 0 then
@@ -2701,6 +3124,7 @@ closeSession = function(sessionId)
   end
 
   if totalTimeoutMs > 0 and not sess.closed then
+    sess:snapshotChildrenSafe()
     pcall(function()
       if type(sess.proc.signal) == "function" then
         sess.proc:signal("SIGTERM")
@@ -2710,6 +3134,8 @@ closeSession = function(sessionId)
   end
 
   if not sess.closed then
+    -- Capture any newly spawned descendants once more before force-kill cleanup.
+    sess:snapshotChildrenSafe()
     pcall(sess.proc.kill, sess.proc)
     sess:waitClosed(1000)
   end

@@ -382,52 +382,84 @@ local function readMcpServers(listing, profileRoot)
   end
 
   if enabledCount > 0 and fs then
-    local cacheDir = managedPath(profileRoot, { "mcp" }, true)
-    if cacheDir then
-      pcall(function()
-        local serverDirs = fs.readDir(cacheDir) or {}
+    local statFn = type(fs.lstat) == "function" and fs.lstat or (type(fs.stat) == "function" and fs.stat or nil)
+    local rootSt = statFn and statFn(profileRoot) or nil
+    if rootSt and rootSt.exists then
+      if rootSt.isSymlink or not rootSt.isDir then
+        error("Invalid Antigravity profile directory: " .. profileRoot, 0)
+      end
+      local cachePath = profileRoot:gsub("/+$", "") .. "/mcp"
+      local cacheSt = statFn(cachePath)
+      if cacheSt and cacheSt.exists then
+        if cacheSt.isSymlink or not cacheSt.isDir then
+          error("Invalid Antigravity MCP cache directory: " .. cachePath, 0)
+        end
+        -- 0.3 parity (inspection.py:55-63,96-101, F96): propagate read/JSON-parse/schema errors
+        -- instead of swallowing corrupted cache files into a partial success list.
+        local serverDirs = fs.readDir(cachePath) or {}
         table.sort(serverDirs, function(a, b)
           return tostring(a and a.name or "") < tostring(b and b.name or "")
         end)
         for _, dir in ipairs(serverDirs) do
           if type(dir) == "table" and dir.isDir and toolsByServer[dir.name] ~= nil then
-            local serverPath = managedPath(profileRoot, { "mcp", dir.name }, true)
-            if serverPath then
-              local toolFiles = fs.readDir(serverPath) or {}
-              table.sort(toolFiles, function(a, b)
-                return tostring(a and a.name or "") < tostring(b and b.name or "")
-              end)
-              local bucket = toolsByServer[dir.name]
-              for _, file in ipairs(toolFiles) do
-                if type(file) == "table" and not file.isDir and endsWith(file.name, ".json") then
-                  local schema = readJsonFile(serverPath .. "/" .. file.name)
-                  if isPlainObject(schema) and type(schema.name) == "string" and schema.name ~= "" then
-                    local tool = {
-                      name = schema.name,
-                      description = type(schema.description) == "string" and schema.description or "",
-                    }
-                    if isPlainObject(schema.parameters) then
-                      tool.parameters = schema.parameters
-                    end
-                    bucket[#bucket + 1] = tool
-                  end
+            local serverPath = cachePath .. "/" .. dir.name
+            local serverSt = statFn(serverPath)
+            if not serverSt or not serverSt.exists or serverSt.isSymlink or not serverSt.isDir then
+              error("Invalid Antigravity MCP server cache directory: " .. serverPath, 0)
+            end
+            local toolFiles = fs.readDir(serverPath) or {}
+            table.sort(toolFiles, function(a, b)
+              return tostring(a and a.name or "") < tostring(b and b.name or "")
+            end)
+            local bucket = toolsByServer[dir.name]
+            for _, file in ipairs(toolFiles) do
+              if type(file) == "table" and not file.isDir and endsWith(file.name, ".json") then
+                local filePath = serverPath .. "/" .. file.name
+                local raw = fs.readFile(filePath)
+                if type(raw) ~= "string" then
+                  error("Failed to read MCP tool cache file: " .. filePath, 0)
                 end
+                local dok, schema = pcall(json.decode, raw)
+                if not dok then
+                  error("Invalid MCP tool cache JSON in " .. filePath .. ": " .. tostring(schema), 0)
+                end
+                if not isPlainObject(schema) or type(schema.name) ~= "string" or schema.name == "" then
+                  error("Invalid MCP tool schema in " .. filePath .. ": missing non-empty name", 0)
+                end
+                if not isNull(schema.description) and type(schema.description) ~= "string" then
+                  error("Invalid MCP tool schema in " .. filePath .. ": description must be a string", 0)
+                end
+                if not isNull(schema.parameters) and not isPlainObject(schema.parameters) then
+                  error("Invalid MCP tool schema in " .. filePath .. ": parameters must be a JSON object", 0)
+                end
+                local tool = {
+                  name = schema.name,
+                  description = type(schema.description) == "string" and schema.description or "",
+                }
+                if isPlainObject(schema.parameters) then
+                  tool.parameters = schema.parameters
+                end
+                bucket[#bucket + 1] = tool
               end
             end
           end
         end
-      end)
+      end
     end
   end
 
   local servers = makeArray({})
   for _, name in ipairs(order) do
     local status = configured[name]
-    servers[#servers + 1] = {
+    local server = {
       name = name,
       status = status == "disabled" and "disabled" or "enabled",
       tools = makeArray(toolsByServer[name] or {}),
     }
+    if status == "disabled" then
+      server.connection = "disabled"
+    end
+    servers[#servers + 1] = server
   end
   return servers
 end
@@ -843,14 +875,20 @@ local function classifyErrorText(rawText, fromStepPayload)
   }
 end
 
--- Minimal read-only SQLite 3 table B-tree + WAL reader for conversations/<id>.db `steps` table
--- (0.3 I13 parity without requiring a native SQLite driver in the sandboxed plugin runtime).
+-- Read-only SQLite 3 table B-tree + WAL reader for conversations/<id>.db `steps` table
+-- using bazaar.fs.readRange so arbitrarily large DB/WAL files (> 8 MiB) and arbitrary cell
+-- offsets (> 4 MiB) are read on demand with bounded memory (0.3 I13 / F113 parity).
 local function openStepsSqlite(dbPath)
-  if not fs or type(fs.readFile) ~= "function" then
+  if not fs or type(fs.readRange) ~= "function" then
     return nil
   end
-  local okDb, rawDb = pcall(fs.readFile, dbPath)
-  if not okDb or type(rawDb) ~= "string" or #rawDb < 100 or rawDb:sub(1, 16) ~= "SQLite format 3\0" then
+  local dbSt = safeLstat(dbPath)
+  if not dbSt or not dbSt.exists or dbSt.isSymlink or dbSt.isDir or type(dbSt.size) ~= "number" or dbSt.size < 100 then
+    return nil
+  end
+  local dbFileSize = dbSt.size
+  local okHdr, rawHdr = pcall(fs.readRange, dbPath, 0, 100)
+  if not okHdr or type(rawHdr) ~= "string" or #rawHdr < 100 or rawHdr:sub(1, 16) ~= "SQLite format 3\0" then
     return nil
   end
 
@@ -893,73 +931,141 @@ local function openStepsSqlite(dbPath)
     return v
   end
 
-  local pageSize = u16be(rawDb, 17)
+  local pageSize = u16be(rawHdr, 17)
   if pageSize == 1 then pageSize = 65536 end
   if pageSize < 512 or (pageSize & (pageSize - 1)) ~= 0 then
     return nil
   end
-  local reserved = string.byte(rawDb, 21) or 0
+  local reserved = string.byte(rawHdr, 21) or 0
   local usableSize = pageSize - reserved
   if usableSize < 480 then
     return nil
   end
 
-  -- Overlay committed WAL frames if conversations/<id>.db-wal exists and is not a symlink.
-  local walPages = {}
+  -- Index committed WAL frame byte offsets via chunked fs.readRange without loading the
+  -- entire WAL into memory (removes the 8 MiB WAL file cap, F113).
+  local walPageOffsets = {}
+  local walFrameCount = 0
   local walPath = dbPath .. "-wal"
   local walSt = safeLstat(walPath)
-  if walSt and walSt.exists and not walSt.isSymlink and not walSt.isDir then
-    local okWal, rawWal = pcall(fs.readFile, walPath)
-    if okWal and type(rawWal) == "string" and #rawWal >= 32 then
-      local magic = u32be(rawWal, 1)
-      local walPageSize = u32be(rawWal, 9)
-      if (magic == 0x377F0682 or magic == 0x377F0683) and walPageSize == pageSize then
-        local salt1 = u32be(rawWal, 17)
-        local salt2 = u32be(rawWal, 21)
-        local frameLen = 24 + pageSize
-        local pending = {}
-        local pos = 33
-        while pos + frameLen - 1 <= #rawWal do
-          local fPage = u32be(rawWal, pos)
-          local fDbSize = u32be(rawWal, pos + 4)
-          local fSalt1 = u32be(rawWal, pos + 8)
-          local fSalt2 = u32be(rawWal, pos + 12)
-          if fSalt1 ~= salt1 or fSalt2 ~= salt2 or fPage == 0 then
-            break
-          end
-          pending[fPage] = rawWal:sub(pos + 24, pos + 24 + pageSize - 1)
-          if fDbSize > 0 then
-            for pg, bytes in pairs(pending) do
-              walPages[pg] = bytes
+  if walSt and walSt.exists then
+    if walSt.isSymlink or walSt.isDir then
+      return nil
+    end
+    if type(walSt.size) == "number" and walSt.size >= 32 then
+      local walSize = walSt.size
+      local okWalHdr, walHdr = pcall(fs.readRange, walPath, 0, 32)
+      if not okWalHdr or type(walHdr) ~= "string" then
+        local stillSt = safeLstat(walPath)
+        if stillSt and stillSt.exists then
+          return nil
+        end
+      elseif #walHdr == 32 then
+        local magic = u32be(walHdr, 1)
+        local walPageSize = u32be(walHdr, 9)
+        if (magic == 0x377F0682 or magic == 0x377F0683) and walPageSize == pageSize then
+          local salt1 = u32be(walHdr, 17)
+          local salt2 = u32be(walHdr, 21)
+          local frameLen = 24 + pageSize
+          local framesPerChunk = math.max(1, (1024 * 1024) // frameLen)
+          local pending = {}
+          local fileOff = 32
+          local stopScan = false
+          while not stopScan and fileOff + frameLen <= walSize do
+            local availFrames = (walSize - fileOff) // frameLen
+            local readFrames = math.min(framesPerChunk, availFrames)
+            local wantLen = readFrames * frameLen
+            local okChunk, chunk = pcall(fs.readRange, walPath, fileOff, wantLen)
+            if not okChunk or type(chunk) ~= "string" then
+              return nil
             end
-            pending = {}
+            if #chunk < frameLen then
+              break
+            end
+            local pos = 1
+            local chunkLen = #chunk
+            while pos + frameLen - 1 <= chunkLen do
+              local fPage = u32be(chunk, pos)
+              local fDbSize = u32be(chunk, pos + 4)
+              local fSalt1 = u32be(chunk, pos + 8)
+              local fSalt2 = u32be(chunk, pos + 12)
+              if fSalt1 ~= salt1 or fSalt2 ~= salt2 or fPage == 0 then
+                stopScan = true
+                break
+              end
+              walFrameCount = walFrameCount + 1
+              local frameFileOff = fileOff + (pos - 1)
+              pending[fPage] = frameFileOff + 24
+              if fDbSize > 0 then
+                for pg, pgOff in pairs(pending) do
+                  walPageOffsets[pg] = pgOff
+                end
+                pending = {}
+              end
+              pos = pos + frameLen
+            end
+            if chunkLen < wantLen then
+              break
+            end
+            fileOff = fileOff + wantLen
           end
-          pos = pos + frameLen
         end
       end
     end
   end
 
+  local pageCache = {}
+  local pageCacheCount = 0
+  local MAX_PAGE_CACHE = 128
+
   local function getPage(pgNo)
     if not pgNo or pgNo < 1 then
       return nil
     end
-    local wp = walPages[pgNo]
-    if wp then
-      return wp
+    local cached = pageCache[pgNo]
+    if cached ~= nil then
+      return cached
     end
-    local startByte = (pgNo - 1) * pageSize + 1
-    if startByte + pageSize - 1 > #rawDb then
+    local buf
+    local walOff = walPageOffsets[pgNo]
+    if walOff ~= nil then
+      local ok, raw = pcall(fs.readRange, walPath, walOff, pageSize)
+      if ok and type(raw) == "string" and #raw == pageSize then
+        buf = raw
+      end
+    else
+      local off = (pgNo - 1) * pageSize
+      if off + pageSize <= dbFileSize then
+        local ok, raw = pcall(fs.readRange, dbPath, off, pageSize)
+        if ok and type(raw) == "string" and #raw == pageSize then
+          buf = raw
+        end
+      end
+    end
+    if not buf then
       return nil
     end
-    return rawDb:sub(startByte, startByte + pageSize - 1)
+    if pageCacheCount >= MAX_PAGE_CACHE then
+      pageCache = {}
+      pageCacheCount = 0
+    end
+    pageCache[pgNo] = buf
+    pageCacheCount = pageCacheCount + 1
+    return buf
   end
 
-  local function readPayload(pageBuf, startPos, payloadSize, maxBytes)
-    local want = payloadSize
-    if maxBytes and want > maxBytes then
-      want = maxBytes
+  local maxOverflowHops = math.max(2048, (dbFileSize // pageSize) + walFrameCount + 64)
+
+  -- Read exact 1-based byte slice [sliceStart, sliceStart + sliceLen - 1] from a cell payload,
+  -- skipping preceding overflow pages without buffering them in memory (no 4 MiB cell-offset cap).
+  local function readPayloadSlice(pageBuf, startPos, payloadSize, sliceStart, sliceLen)
+    if not payloadSize or payloadSize <= 0 or not sliceStart or sliceStart < 1 or not sliceLen or sliceLen <= 0 then
+      return ""
     end
+    if sliceStart > payloadSize then
+      return ""
+    end
+    local sliceEnd = math.min(payloadSize, sliceStart + sliceLen - 1)
     local maxLocal = usableSize - 35
     local minLocal = ((usableSize - 12) * 32) // 255 - 23
     local localSize = payloadSize
@@ -967,26 +1073,45 @@ local function openStepsSqlite(dbPath)
       local k = minLocal + ((payloadSize - minLocal) % (usableSize - 4))
       localSize = (k <= maxLocal) and k or minLocal
     end
-    local firstTake = math.min(localSize, want)
-    local chunks = { pageBuf:sub(startPos, startPos + firstTake - 1) }
-    local got = #chunks[1]
-    if got >= want or payloadSize <= maxLocal then
+    local chunks = {}
+    if sliceStart <= localSize then
+      local takeEnd = math.min(localSize, sliceEnd)
+      chunks[#chunks + 1] = pageBuf:sub(startPos + sliceStart - 1, startPos + takeEnd - 1)
+    end
+    if sliceEnd <= localSize or payloadSize <= maxLocal then
       return table.concat(chunks)
     end
     local ovPage = u32be(pageBuf, startPos + localSize)
+    local ovChunkSize = usableSize - 4
+    local curStart = localSize + 1
     local hops = 0
-    while ovPage ~= 0 and got < want and hops < 1024 do
+    while ovPage ~= 0 and curStart <= sliceEnd and hops < maxOverflowHops do
       hops = hops + 1
       local ovBuf = getPage(ovPage)
       if not ovBuf then
         break
       end
-      ovPage = u32be(ovBuf, 1)
-      local take = math.min(usableSize - 4, want - got)
-      chunks[#chunks + 1] = ovBuf:sub(5, 5 + take - 1)
-      got = got + take
+      local nextOv = u32be(ovBuf, 1)
+      local curEnd = math.min(payloadSize, curStart + ovChunkSize - 1)
+      if curEnd >= sliceStart then
+        local takeStart = math.max(sliceStart, curStart)
+        local takeEnd = math.min(sliceEnd, curEnd)
+        local relStart = 5 + (takeStart - curStart)
+        local relEnd = 5 + (takeEnd - curStart)
+        chunks[#chunks + 1] = ovBuf:sub(relStart, relEnd)
+      end
+      curStart = curStart + ovChunkSize
+      ovPage = nextOv
     end
     return table.concat(chunks)
+  end
+
+  local function readPayload(pageBuf, startPos, payloadSize, maxBytes)
+    local want = payloadSize
+    if maxBytes and want > maxBytes then
+      want = maxBytes
+    end
+    return readPayloadSlice(pageBuf, startPos, payloadSize, 1, want)
   end
 
   local function decodeRecord(payload, rowid, maxColBytes)
@@ -1082,6 +1207,51 @@ local function openStepsSqlite(dbPath)
     visit(rootPage, 0)
   end
 
+  local function findRightmostCell(rootPage)
+    local visited = {}
+    local function visit(pgNo, depth)
+      if depth > 64 or visited[pgNo] then
+        return nil
+      end
+      visited[pgNo] = true
+      local buf = getPage(pgNo)
+      if not buf then
+        return nil
+      end
+      local hdrOff = (pgNo == 1) and 101 or 1
+      local ptype = string.byte(buf, hdrOff)
+      local cellCount = u16be(buf, hdrOff + 3)
+      if ptype == 0x05 then -- interior table b-tree: descend right-to-left
+        local rightMost = u32be(buf, hdrOff + 8)
+        local rBuf, rP2, rSize, rRowid = visit(rightMost, depth + 1)
+        if rBuf then
+          return rBuf, rP2, rSize, rRowid
+        end
+        local ptrStart = hdrOff + 12
+        for i = cellCount - 1, 0, -1 do
+          local cOff = u16be(buf, ptrStart + i * 2) + 1
+          local leftChild = u32be(buf, cOff)
+          local lBuf, lP2, lSize, lRowid = visit(leftChild, depth + 1)
+          if lBuf then
+            return lBuf, lP2, lSize, lRowid
+          end
+        end
+      elseif ptype == 0x0D then -- leaf table b-tree: highest rowid is last cell
+        local ptrStart = hdrOff + 8
+        for i = cellCount - 1, 0, -1 do
+          local cOff = u16be(buf, ptrStart + i * 2) + 1
+          local payloadSize, p1 = readVarint(buf, cOff)
+          local rowid, p2 = readVarint(buf, p1)
+          if payloadSize and rowid then
+            return buf, p2, payloadSize, rowid
+          end
+        end
+      end
+      return nil
+    end
+    return visit(rootPage, 0)
+  end
+
   local function walkTableBTree(rootPage, visitor, maxPayloadBytes)
     walkTableBTreeCells(rootPage, function(buf, p2, payloadSize, rowid)
       local payload = readPayload(buf, p2, payloadSize, maxPayloadBytes)
@@ -1106,19 +1276,17 @@ local function openStepsSqlite(dbPath)
     return 0
   end
 
-  local MAX_CELL_READ = 4 * 1024 * 1024
-
   local function readRecordHeader(buf, p2, payloadSize)
-    local probe = readPayload(buf, p2, payloadSize, 512)
+    local probe = readPayloadSlice(buf, p2, payloadSize, 1, 512)
     local hdrSize, pos = readVarint(probe, 1)
     if not hdrSize or hdrSize < 1 then
       return nil, nil, nil
     end
     if hdrSize > #probe then
-      if hdrSize > 65536 then
+      if hdrSize > payloadSize or hdrSize > 1024 * 1024 then
         return nil, nil, nil
       end
-      probe = readPayload(buf, p2, payloadSize, hdrSize)
+      probe = readPayloadSlice(buf, p2, payloadSize, 1, hdrSize)
       if #probe < hdrSize then
         return nil, nil, nil
       end
@@ -1159,20 +1327,20 @@ local function openStepsSqlite(dbPath)
     elseif targetSt >= 1 and targetSt <= 6 then
       local byteLen = serialTypeLen(targetSt)
       local wantEnd = offset + byteLen - 1
-      if wantEnd > MAX_CELL_READ then
+      if wantEnd <= #probe then
+        return readSignedInt(probe, offset, byteLen)
+      end
+      local data = readPayloadSlice(buf, p2, payloadSize, offset, byteLen)
+      if #data < byteLen then
         return nil
       end
-      local data = (wantEnd <= #probe) and probe or readPayload(buf, p2, payloadSize, wantEnd)
-      if wantEnd > #data then
-        return nil
-      end
-      return readSignedInt(data, offset, byteLen)
+      return readSignedInt(data, 1, byteLen)
     end
     return nil
   end
 
   local function readColumnBytes(buf, p2, payloadSize, targetCol, maxColBytes)
-    -- Read enough of the record header to locate targetCol's exact byte offset and length.
+    -- Read record header to locate targetCol's exact byte offset and slice directly up to maxColBytes.
     local probe, hdrSize, pos = readRecordHeader(buf, p2, payloadSize)
     if not probe then
       return ""
@@ -1198,15 +1366,14 @@ local function openStepsSqlite(dbPath)
     end
     local byteLen = serialTypeLen(targetSt)
     local take = math.min(byteLen, maxColBytes)
+    if take <= 0 then
+      return ""
+    end
     local wantEnd = offset + take - 1
-    if wantEnd > MAX_CELL_READ then
-      return ""
+    if wantEnd <= #probe then
+      return probe:sub(offset, wantEnd)
     end
-    local full = (wantEnd <= #probe) and probe or readPayload(buf, p2, payloadSize, wantEnd)
-    if offset > #full then
-      return ""
-    end
-    return full:sub(offset, math.min(#full, wantEnd))
+    return readPayloadSlice(buf, p2, payloadSize, offset, take)
   end
 
   -- Locate `steps` table rootpage & schema from sqlite_master (page 1).
@@ -1342,6 +1509,27 @@ local function openStepsSqlite(dbPath)
         end
       end)
     end,
+    findLatestStep = function()
+      if idxIsRowid then
+        local buf, p2, payloadSize, rowid = findRightmostCell(stepsRoot)
+        if buf and type(rowid) == "number" then
+          return rowid, buf, p2, payloadSize
+        end
+        return nil
+      end
+      local bestIdx = nil
+      local bestBuf, bestP2, bestSize = nil, nil, nil
+      walkTableBTreeCells(stepsRoot, function(buf, p2, payloadSize, rowid)
+        local rowIdx = readColumnInt(buf, p2, payloadSize, idxCol, rowid, false)
+        if type(rowIdx) == "number" and (bestIdx == nil or rowIdx > bestIdx) then
+          bestIdx = rowIdx
+          bestBuf = buf
+          bestP2 = p2
+          bestSize = payloadSize
+        end
+      end)
+      return bestIdx, bestBuf, bestP2, bestSize
+    end,
     readStepType = function(buf, p2, payloadSize)
       return readColumnInt(buf, p2, payloadSize, typeCol, nil, false)
     end,
@@ -1363,7 +1551,7 @@ local function readLastStepIndex(sessionId, profileRoot)
   if rootSt and (rootSt.isSymlink or (rootSt.exists and not rootSt.isDir)) then
     return nil
   end
-  local convPath = profileRoot .. "/conversations"
+  local convPath = profileRoot:gsub("/+$", "") .. "/conversations"
   local convSt = safeLstat(convPath)
   if not convSt or not convSt.exists then
     return -1
@@ -1384,13 +1572,11 @@ local function readLastStepIndex(sessionId, profileRoot)
     if not db then
       return nil
     end
-    local highest = -1
-    db.walkSteps(function(rowIdx)
-      if rowIdx > highest then
-        highest = rowIdx
-      end
-    end)
-    return highest
+    local latestIdx = db.findLatestStep()
+    if type(latestIdx) ~= "number" then
+      return -1
+    end
+    return latestIdx
   end)
   if not ok then
     return nil
@@ -1400,64 +1586,157 @@ end
 
 local function readStepError(sessionId, afterIndex, profileRoot)
   if afterIndex == nil then
-    return nil
+    return nil, false
   end
   if profileRoot == nil then
     profileRoot = DEFAULT_PROFILE_ROOT
   end
   local validId = validSessionId(sessionId)
   if not validId then
-    return nil
+    return nil, false
   end
   local dbPath = managedPath(profileRoot, { "conversations", validId .. ".db" }, false)
   if not dbPath then
-    return nil
+    return nil, false
   end
-  local ok, outcome = pcall(function()
+  local ok, outcome, checked = pcall(function()
     local db = openStepsSqlite(dbPath)
     if not db then
-      return nil
+      return nil, false
     end
-    local bestIdx = afterIndex
-    local bestBuf, bestP2, bestSize = nil, nil, nil
-    db.walkSteps(function(rowIdx, buf, p2, payloadSize)
-      if rowIdx > bestIdx then
-        bestIdx = rowIdx
-        bestBuf = buf
-        bestP2 = p2
-        bestSize = payloadSize
-      end
-    end)
-    if not bestBuf then
-      return nil
+    local latestIdx, bestBuf, bestP2, bestSize = db.findLatestStep()
+    if not bestBuf or type(latestIdx) ~= "number" or latestIdx <= afterIndex then
+      return nil, true
     end
     local bestType = db.readStepType(bestBuf, bestP2, bestSize)
     if bestType ~= ERROR_STEP_TYPE then
-      return nil
+      return nil, true
     end
     local rawPayload = db.readStepPayload(bestBuf, bestP2, bestSize, MAX_ERROR_PAYLOAD_BYTES)
     local text = ""
     if type(rawPayload) == "string" and rawPayload ~= "" then
       text = decodeUtf8(rawPayload:sub(1, MAX_ERROR_PAYLOAD_BYTES), false)
     end
-    return classifyErrorText(text, true)
+    return classifyErrorText(text, true), true
   end)
   if not ok then
-    return nil
+    return nil, false
   end
-  return outcome
+  return outcome, checked == true
 end
 
-local function readLastTranscriptError(sessionId, profileRoot)
+local function extractTranscriptStepIndex(step)
+  if not isPlainObject(step) then
+    return nil
+  end
+  if type(step.step_index) == "number" and math.type(step.step_index) == "integer" then
+    return step.step_index
+  end
+  if type(step.stepIndex) == "number" and math.type(step.stepIndex) == "integer" then
+    return step.stepIndex
+  end
+  return nil
+end
+
+local function readTranscriptWatermark(sessionId, profileRoot)
   if profileRoot == nil then
     profileRoot = DEFAULT_PROFILE_ROOT
+  end
+  if not fs then
+    return nil
   end
   local validId = validSessionId(sessionId)
   if not validId then
     return nil
   end
-  local step = readLastTranscriptStep(profileRoot, validId)
-  if not step then
+  local rootSt = safeLstat(profileRoot)
+  if rootSt and (rootSt.isSymlink or (rootSt.exists and not rootSt.isDir)) then
+    return nil
+  end
+  local current = profileRoot:gsub("/+$", "")
+  local parts = { "brain", validId, ".system_generated", "logs", "transcript.jsonl" }
+  for idx, part in ipairs(parts) do
+    current = current .. "/" .. part
+    local st = safeLstat(current)
+    if not st or not st.exists then
+      return { size = 0, stepIndex = -1 }
+    end
+    if st.isSymlink then
+      return nil
+    end
+    local wantDir = idx < #parts
+    if wantDir and not st.isDir then
+      return nil
+    end
+    if not wantDir then
+      if st.isDir or type(st.size) ~= "number" then
+        return nil
+      end
+      local lastStep = readLastTranscriptStep(profileRoot, validId)
+      return {
+        size = st.size,
+        stepIndex = extractTranscriptStepIndex(lastStep),
+      }
+    end
+  end
+  return nil
+end
+
+local function readLastTranscriptError(sessionId, watermark, profileRoot)
+  -- 0.3 parity (F112): require per-turn watermark and only inspect entries strictly after it.
+  if type(watermark) ~= "table" or type(watermark.size) ~= "number" then
+    return nil
+  end
+  if profileRoot == nil then
+    profileRoot = DEFAULT_PROFILE_ROOT
+  end
+  if not fs then
+    return nil
+  end
+  local validId = validSessionId(sessionId)
+  if not validId then
+    return nil
+  end
+  local transcript = managedPath(
+    profileRoot,
+    { "brain", validId, ".system_generated", "logs", "transcript.jsonl" },
+    false
+  )
+  if not transcript then
+    return nil
+  end
+  local st = safeLstat(transcript)
+  if not st or not st.exists or st.isSymlink or st.isDir or type(st.size) ~= "number" then
+    return nil
+  end
+  if st.size <= watermark.size then
+    return nil
+  end
+  local ok, step = pcall(function()
+    local startOff = math.max(watermark.size, st.size - TRANSCRIPT_MAX_TAIL_BYTES)
+    local readLen = st.size - startOff
+    if readLen <= 0 then
+      return nil
+    end
+    local tailText
+    if type(fs.readRange) == "function" then
+      tailText = fs.readRange(transcript, startOff, readLen)
+    elseif type(fs.readFileTail) == "function" then
+      tailText = fs.readFileTail(transcript, { maxBytes = readLen })
+    elseif st.size <= TRANSCRIPT_MAX_TAIL_BYTES then
+      local all = fs.readFile(transcript)
+      tailText = type(all) == "string" and all:sub(startOff + 1) or ""
+    else
+      return nil
+    end
+    local truncatedAtStart = startOff > watermark.size
+    return parseLastTranscriptLine(tailText, truncatedAtStart)
+  end)
+  if not ok or not isPlainObject(step) then
+    return nil
+  end
+  local entryIdx = extractTranscriptStepIndex(step)
+  if watermark.stepIndex ~= nil and entryIdx ~= nil and entryIdx <= watermark.stepIndex then
     return nil
   end
   local stype = tostring(step.type or "")
@@ -1482,6 +1761,7 @@ return {
   classifyErrorText = classifyErrorText,
   readLastStepIndex = readLastStepIndex,
   readStepError = readStepError,
+  readTranscriptWatermark = readTranscriptWatermark,
   readLastTranscriptError = readLastTranscriptError,
   decodeUtf8 = decodeUtf8,
   parseModelsOutput = parseModelsOutput,

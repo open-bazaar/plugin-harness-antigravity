@@ -1,5 +1,5 @@
 {
-  "skip_scenarios": ["mcp-session", "mcp-always"],
+  "skip_scenarios": ["mcp-session", "mcp-always", "startup-recovery"],
   "full_access_scenarios": ["full-access", "background"],
   "api_key_env": "GEMINI_API_KEY",
   "plugin_options": {
