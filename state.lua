@@ -1231,14 +1231,55 @@ local function openStepsSqlite(dbPath)
   end
 
   -- Parse column positions and whether `idx` is an INTEGER PRIMARY KEY alias for rowid
-  -- (both inline `idx INTEGER PRIMARY KEY` and table-level `PRIMARY KEY (idx)`).
-  local idxCol, idxIsInteger, idxIsRowid, typeCol, payloadCol = nil, false, false, nil, nil
+  -- (both inline e.g. `idx INTEGER NOT NULL PRIMARY KEY` and table-level `PRIMARY KEY (idx)`).
+  local isWithoutRowid = stepsSql:upper():find("%)%s*WITHOUT%s+ROWID") ~= nil
+  local idxCol, idxIsInteger, idxHasInlinePk, typeCol, payloadCol = nil, false, false, nil, nil
   local tablePkCol = nil
   local body = stepsSql:match("%((.*)%)")
   if body then
     local colIndex = 0
     local depth = 0
     local startPos = 1
+    local function restAfterIdent(raw)
+      local s = trim(raw or "")
+      local r = s:match('^"[^"]+"%s*(.*)$')
+        or s:match("^`[^`]+`%s*(.*)$")
+        or s:match("^%[[^%]]+%]%s*(.*)$")
+        or s:match("^[A-Za-z_][A-Za-z0-9_]*%s*(.*)$")
+      return r or ""
+    end
+    local function isExactIntegerColumnType(restUpper)
+      -- SQLite rowid alias requires exact declared type INTEGER (not INT/BIGINT/etc.)
+      -- followed immediately by end-of-def or a column constraint keyword.
+      local after = restUpper:match("^INTEGER(.*)$")
+      if not after then
+        return false
+      end
+      local nextWord = after:match("^%s+([A-Z_]+)")
+      if not nextWord then
+        return after:match("^%s*$") ~= nil
+      end
+      return nextWord == "PRIMARY"
+        or nextWord == "NOT"
+        or nextWord == "NULL"
+        or nextWord == "UNIQUE"
+        or nextWord == "CHECK"
+        or nextWord == "DEFAULT"
+        or nextWord == "COLLATE"
+        or nextWord == "REFERENCES"
+        or nextWord == "GENERATED"
+        or nextWord == "AS"
+        or nextWord == "CONSTRAINT"
+    end
+    local function hasRowidInlinePrimaryKey(restUpper)
+      -- Match column-level PRIMARY KEY not followed by DESC (SQLite rowid-alias rule).
+      for afterPk in restUpper:gmatch("PRIMARY%s+KEY(.*)") do
+        if not afterPk:match("^%s+DESC%f[^A-Z0-9_]") then
+          return true
+        end
+      end
+      return false
+    end
     local function handleDef(def)
       local cleaned = trim(def)
       if cleaned == "" then return end
@@ -1262,11 +1303,12 @@ local function openStepsSqlite(dbPath)
       if low then
         if low == "idx" then
           idxCol = colIndex
-          if upper:find("INTEGER") then
+          local restUpper = restAfterIdent(cleaned):upper()
+          if isExactIntegerColumnType(restUpper) then
             idxIsInteger = true
           end
-          if upper:find("INTEGER%s+PRIMARY%s+KEY") then
-            idxIsRowid = true
+          if hasRowidInlinePrimaryKey(restUpper) then
+            idxHasInlinePk = true
           end
         elseif low == "step_type" then
           typeCol = colIndex
@@ -1286,9 +1328,7 @@ local function openStepsSqlite(dbPath)
     end
     handleDef(body:sub(startPos))
   end
-  if idxIsInteger and tablePkCol == "idx" then
-    idxIsRowid = true
-  end
+  local idxIsRowid = (not isWithoutRowid) and idxIsInteger and (idxHasInlinePk or tablePkCol == "idx")
   if not idxCol or not typeCol or not payloadCol then
     return nil
   end
