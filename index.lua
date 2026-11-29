@@ -1126,6 +1126,7 @@ function AcpTurn:_runSettleLoop(gen)
   local function finishClassifiedError(classified)
     if classified.sessionBroken then
       self.session.broken = true
+      self.session.sessionCorrupted = true
       -- 0.3 I13 parity: clear provider_thread_id (preserveThread=false) so the next turn
       -- opens a fresh session/new instead of looping on INVALID_THINKING_SIGNATURE.
       self.session:emitSessionExpired({ reason = "session_corrupted", preserveThread = false })
@@ -2376,7 +2377,7 @@ local function reconcileSession(sessionId, input)
         reconcile = false,
       }
     end
-    local broken = sess.broken == true
+    local corrupted = sess.sessionCorrupted == true
     local oldProviderId = sess.providerSessionId
     closeSession(sessionId)
     local reopenInput = {}
@@ -2384,7 +2385,7 @@ local function reconcileSession(sessionId, input)
       reopenInput[k] = v
     end
     reopenInput.sessionId = sessionId
-    if broken then
+    if corrupted then
       reopenInput.resumeSessionId = ""
     elseif isNonEmptyString(oldProviderId) then
       reopenInput.resumeSessionId = oldProviderId
@@ -2431,12 +2432,20 @@ local function startTurn(sessionId, input)
       reconcile = true,
     }
   end
-  if sess.broken then
+  if sess.sessionCorrupted then
     return {
       status = "failed",
       failureReason = "state_mismatch",
       error = "antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened",
       reconcile = false,
+    }
+  end
+  if sess.broken or sess.protocolFailed then
+    return {
+      status = "failed",
+      failureReason = "connection_lost",
+      error = "antigravity: session " .. tostring(sessionId) .. " is disconnected",
+      reconcile = true,
     }
   end
   if sess.startingTurn or (sess.activeTurn and not sess.activeTurn.finished) then
@@ -2487,12 +2496,20 @@ local function startTurn(sessionId, input)
         reconcile = true,
       }
     end
-    if sess.broken then
+    if sess.sessionCorrupted then
       return {
         status = "failed",
         failureReason = "state_mismatch",
         error = "antigravity: session " .. tostring(sessionId) .. " is corrupted and must be reopened",
         reconcile = false,
+      }
+    end
+    if sess.broken or sess.protocolFailed then
+      return {
+        status = "failed",
+        failureReason = "connection_lost",
+        error = "antigravity: session " .. tostring(sessionId) .. " is disconnected",
+        reconcile = true,
       }
     end
 

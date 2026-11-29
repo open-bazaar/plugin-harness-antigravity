@@ -1044,7 +1044,7 @@ local function openStepsSqlite(dbPath)
     return cols
   end
 
-  local function walkTableBTree(rootPage, visitor, maxPayloadBytes)
+  local function walkTableBTreeCells(rootPage, visitor)
     local visited = {}
     local function visit(pgNo, depth)
       if depth > 64 or visited[pgNo] then
@@ -1074,16 +1074,22 @@ local function openStepsSqlite(dbPath)
           local payloadSize, p1 = readVarint(buf, cOff)
           local rowid, p2 = readVarint(buf, p1)
           if payloadSize and rowid then
-            local payload = readPayload(buf, p2, payloadSize, maxPayloadBytes)
-            local cols = decodeRecord(payload, rowid, maxPayloadBytes)
-            if cols then
-              visitor(cols, buf, p2, payloadSize, rowid)
-            end
+            visitor(buf, p2, payloadSize, rowid)
           end
         end
       end
     end
     visit(rootPage, 0)
+  end
+
+  local function walkTableBTree(rootPage, visitor, maxPayloadBytes)
+    walkTableBTreeCells(rootPage, function(buf, p2, payloadSize, rowid)
+      local payload = readPayload(buf, p2, payloadSize, maxPayloadBytes)
+      local cols = decodeRecord(payload, rowid, maxPayloadBytes)
+      if cols then
+        visitor(cols, buf, p2, payloadSize, rowid)
+      end
+    end)
   end
 
   local function serialTypeLen(st)
@@ -1100,15 +1106,76 @@ local function openStepsSqlite(dbPath)
     return 0
   end
 
-  local function readColumnBytes(buf, p2, payloadSize, targetCol, maxColBytes)
-    -- Read enough of the record header to locate targetCol's exact byte offset and length.
+  local MAX_CELL_READ = 4 * 1024 * 1024
+
+  local function readRecordHeader(buf, p2, payloadSize)
     local probe = readPayload(buf, p2, payloadSize, 512)
     local hdrSize, pos = readVarint(probe, 1)
     if not hdrSize or hdrSize < 1 then
-      return ""
+      return nil, nil, nil
     end
     if hdrSize > #probe then
-      probe = readPayload(buf, p2, payloadSize, math.min(hdrSize, 65536))
+      if hdrSize > 65536 then
+        return nil, nil, nil
+      end
+      probe = readPayload(buf, p2, payloadSize, hdrSize)
+      if #probe < hdrSize then
+        return nil, nil, nil
+      end
+    end
+    return probe, hdrSize, pos
+  end
+
+  local function readColumnInt(buf, p2, payloadSize, targetCol, rowid, isRowidAlias)
+    if isRowidAlias then
+      return rowid
+    end
+    local probe, hdrSize, pos = readRecordHeader(buf, p2, payloadSize)
+    if not probe then
+      return nil
+    end
+    local offset = hdrSize + 1
+    local targetSt = nil
+    local colIdx = 0
+    while pos <= hdrSize and colIdx < targetCol do
+      local st, nextPos = readVarint(probe, pos)
+      if not st or nextPos <= pos then
+        break
+      end
+      colIdx = colIdx + 1
+      if colIdx == targetCol then
+        targetSt = st
+        break
+      end
+      offset = offset + serialTypeLen(st)
+      pos = nextPos
+    end
+    if targetSt == nil or targetSt == 0 then
+      return nil
+    elseif targetSt == 8 then
+      return 0
+    elseif targetSt == 9 then
+      return 1
+    elseif targetSt >= 1 and targetSt <= 6 then
+      local byteLen = serialTypeLen(targetSt)
+      local wantEnd = offset + byteLen - 1
+      if wantEnd > MAX_CELL_READ then
+        return nil
+      end
+      local data = (wantEnd <= #probe) and probe or readPayload(buf, p2, payloadSize, wantEnd)
+      if wantEnd > #data then
+        return nil
+      end
+      return readSignedInt(data, offset, byteLen)
+    end
+    return nil
+  end
+
+  local function readColumnBytes(buf, p2, payloadSize, targetCol, maxColBytes)
+    -- Read enough of the record header to locate targetCol's exact byte offset and length.
+    local probe, hdrSize, pos = readRecordHeader(buf, p2, payloadSize)
+    if not probe then
+      return ""
     end
     local offset = hdrSize + 1
     local targetSt = nil
@@ -1132,11 +1199,10 @@ local function openStepsSqlite(dbPath)
     local byteLen = serialTypeLen(targetSt)
     local take = math.min(byteLen, maxColBytes)
     local wantEnd = offset + take - 1
-    local MAX_CELL_READ = 4 * 1024 * 1024
     if wantEnd > MAX_CELL_READ then
       return ""
     end
-    local full = readPayload(buf, p2, payloadSize, wantEnd)
+    local full = (wantEnd <= #probe) and probe or readPayload(buf, p2, payloadSize, wantEnd)
     if offset > #full then
       return ""
     end
@@ -1228,16 +1294,16 @@ local function openStepsSqlite(dbPath)
   end
 
   return {
-    walkSteps = function(visitor, maxPayloadBytes)
-      walkTableBTree(stepsRoot, function(cols, buf, p2, payloadSize)
-        local rowIdx = cols[idxCol]
-        if rowIdx == nil and idxIsRowid then
-          rowIdx = cols._rowid
-        end
+    walkSteps = function(visitor)
+      walkTableBTreeCells(stepsRoot, function(buf, p2, payloadSize, rowid)
+        local rowIdx = readColumnInt(buf, p2, payloadSize, idxCol, rowid, idxIsRowid)
         if type(rowIdx) == "number" then
-          visitor(rowIdx, cols[typeCol], buf, p2, payloadSize)
+          visitor(rowIdx, buf, p2, payloadSize)
         end
-      end, maxPayloadBytes)
+      end)
+    end,
+    readStepType = function(buf, p2, payloadSize)
+      return readColumnInt(buf, p2, payloadSize, typeCol, nil, false)
     end,
     readStepPayload = function(buf, p2, payloadSize, maxBytes)
       return readColumnBytes(buf, p2, payloadSize, payloadCol, maxBytes)
@@ -1283,7 +1349,7 @@ local function readLastStepIndex(sessionId, profileRoot)
       if rowIdx > highest then
         highest = rowIdx
       end
-    end, 512)
+    end)
     return highest
   end)
   if not ok then
@@ -1313,18 +1379,20 @@ local function readStepError(sessionId, afterIndex, profileRoot)
       return nil
     end
     local bestIdx = afterIndex
-    local bestType = nil
     local bestBuf, bestP2, bestSize = nil, nil, nil
-    db.walkSteps(function(rowIdx, stepType, buf, p2, payloadSize)
+    db.walkSteps(function(rowIdx, buf, p2, payloadSize)
       if rowIdx > bestIdx then
         bestIdx = rowIdx
-        bestType = stepType
         bestBuf = buf
         bestP2 = p2
         bestSize = payloadSize
       end
-    end, 512)
-    if bestType ~= ERROR_STEP_TYPE or not bestBuf then
+    end)
+    if not bestBuf then
+      return nil
+    end
+    local bestType = db.readStepType(bestBuf, bestP2, bestSize)
+    if bestType ~= ERROR_STEP_TYPE then
       return nil
     end
     local rawPayload = db.readStepPayload(bestBuf, bestP2, bestSize, MAX_ERROR_PAYLOAD_BYTES)
