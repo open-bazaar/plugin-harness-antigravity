@@ -54,6 +54,9 @@ write_only = true
 "apiKey.title" = "API key"
 "apiKey.description" = "A Gemini API key for this runtime when the Antigravity CLI modelProvider is set to gemini."
 "apiKey.empty" = "Use the Antigravity CLI's configured authentication"
+"api_key.title" = "API key"
+"api_key.description" = "A Gemini API key for this runtime when the Antigravity CLI modelProvider is set to gemini."
+"api_key.empty" = "Use the Antigravity CLI's configured authentication"
 
 [config_schema.x-locales.zh-CN]
 "model.title" = "模型"
@@ -65,3 +68,6 @@ write_only = true
 "apiKey.title" = "API Key"
 "apiKey.description" = "Antigravity CLI 的 modelProvider 设为 gemini 时，这个运行时使用的 Gemini API Key。"
 "apiKey.empty" = "沿用 Antigravity CLI 的认证设置"
+"api_key.title" = "API Key"
+"api_key.description" = "Antigravity CLI 的 modelProvider 设为 gemini 时，这个运行时使用的 Gemini API Key。"
+"api_key.empty" = "沿用 Antigravity CLI 的认证设置"
