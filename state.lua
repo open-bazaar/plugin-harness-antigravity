@@ -7,15 +7,24 @@ local values = require "values"
 
 local state = {}
 
-local PROFILE_ROOT = "~/.gemini/antigravity-cli"
-local MAX_JSON_FILE_BYTES = 1024 * 1024
-local MAX_DETACHED_CHILDREN = 64
-local MAX_MESSAGE_FILES = 2048
-local TRANSCRIPT_TAIL_CAPS = { 64 * 1024, 256 * 1024 }
+local EMPTY = values.EMPTY
 
-local HIGH_PRIORITY_MESSAGE = "MESSAGE_PRIORITY_HIGH"
-local LOW_PRIORITY_MESSAGE = "MESSAGE_PRIORITY_LOW"
-local KILLED_SUBAGENT_STATE = "SUBAGENT_STATE_KILLED"
+local PROFILE_ROOT <const> = "~/.gemini/antigravity-cli"
+local MAX_JSON_FILE_BYTES <const> = 1024 * 1024
+local MAX_DETACHED_CHILDREN <const> = 64
+local MAX_MESSAGE_FILES <const> = 2048
+
+local HIGH_PRIORITY_MESSAGE <const> = "MESSAGE_PRIORITY_HIGH"
+local LOW_PRIORITY_MESSAGE <const> = "MESSAGE_PRIORITY_LOW"
+local KILLED_SUBAGENT_STATE <const> = "SUBAGENT_STATE_KILLED"
+local HIGH_PRIORITY_TAG <const> = "priority=MESSAGE_PRIORITY_HIGH"
+local LOW_PRIORITY_TAG <const> = "priority=MESSAGE_PRIORITY_LOW"
+
+local READ_JSON_OPTS = { max_bytes = MAX_JSON_FILE_BYTES, no_follow = true }
+local TRANSCRIPT_TAIL_OPTS = {
+	{ max_bytes = 64 * 1024, tail = true, no_follow = true },
+	{ max_bytes = 256 * 1024, tail = true, no_follow = true },
+}
 
 local function valid_session_id(session_id)
 	if not values.is_string(session_id) or #session_id == 0 or #session_id > 64 then
@@ -28,7 +37,7 @@ local function valid_session_id(session_id)
 end
 
 local function read_json_file(path)
-	local ok, raw = pcall(fs.read, path, { max_bytes = MAX_JSON_FILE_BYTES, no_follow = true })
+	local ok, raw = pcall(fs.read, path, READ_JSON_OPTS)
 	if not ok or not values.is_string(raw) or raw == "" then
 		return nil
 	end
@@ -60,8 +69,8 @@ end
 
 local function read_inbox_messages(conversation_id)
 	local dir, names = inbox_entries(conversation_id)
-	if dir == nil then
-		return {}
+	if dir == nil or #names == 0 then
+		return EMPTY
 	end
 	local messages = {}
 	for i = 1, #names do
@@ -98,16 +107,16 @@ end
 
 function state.active_subagent_calls(session_id, tool_call_set)
 	if not values.is_table(tool_call_set) or next(tool_call_set) == nil then
-		return {}
+		return EMPTY
 	end
 	local valid_id = valid_session_id(session_id)
 	if valid_id == nil then
-		return {}
+		return EMPTY
 	end
 	local subagents_dir = PROFILE_ROOT .. "/brain/" .. valid_id .. "/.system_generated/subagents"
 	local ok, entries = pcall(fs.list, subagents_dir)
 	if not ok or not values.is_table(entries) then
-		return {}
+		return EMPTY
 	end
 	local child_ids = {}
 	for i = 1, #entries do
@@ -120,7 +129,7 @@ function state.active_subagent_calls(session_id, tool_call_set)
 		end
 	end
 	if #child_ids == 0 or #child_ids > MAX_DETACHED_CHILDREN then
-		return {}
+		return EMPTY
 	end
 
 	local reported = {}
@@ -220,9 +229,10 @@ local function read_last_transcript_step(session_id)
 		return nil
 	end
 	local size = tonumber(st.size) or 0
-	for i = 1, #TRANSCRIPT_TAIL_CAPS do
-		local cap = TRANSCRIPT_TAIL_CAPS[i]
-		local ok, chunk = pcall(fs.read, path, { max_bytes = cap, tail = true, no_follow = true })
+	for i = 1, #TRANSCRIPT_TAIL_OPTS do
+		local opts = TRANSCRIPT_TAIL_OPTS[i]
+		local cap = opts.max_bytes
+		local ok, chunk = pcall(fs.read, path, opts)
 		if not ok or not values.is_string(chunk) then
 			return nil
 		end
@@ -276,23 +286,25 @@ function state.has_pending_reply(session_id)
 	if not values.is_string(content) then
 		return true
 	end
-	return content:find("priority=" .. HIGH_PRIORITY_MESSAGE, 1, true) ~= nil
-		or content:find("priority=" .. LOW_PRIORITY_MESSAGE, 1, true) == nil
+	return content:find(HIGH_PRIORITY_TAG, 1, true) ~= nil
+		or content:find(LOW_PRIORITY_TAG, 1, true) == nil
+end
+
+local function has_live_disk_work_inner(session_id, subagent_call_set, background_task_set)
+	if #state.active_subagent_calls(session_id, subagent_call_set) > 0 then
+		return true
+	end
+	if state.has_live_background_tasks(session_id, background_task_set) then
+		return true
+	end
+	if state.has_pending_reply(session_id) then
+		return true
+	end
+	return false
 end
 
 function state.has_live_disk_work(session_id, subagent_call_set, background_task_set)
-	local ok, busy = pcall(function()
-		if #state.active_subagent_calls(session_id, subagent_call_set) > 0 then
-			return true
-		end
-		if state.has_live_background_tasks(session_id, background_task_set) then
-			return true
-		end
-		if state.has_pending_reply(session_id) then
-			return true
-		end
-		return false
-	end)
+	local ok, busy = pcall(has_live_disk_work_inner, session_id, subagent_call_set, background_task_set)
 	return ok and busy == true
 end
 

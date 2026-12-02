@@ -15,7 +15,7 @@ local USAGE_FIELDS = {
 	{ src = "totalTokens", dst = "total_tokens" },
 }
 
-local EXECUTOR_ERROR_PREFIX = "\n⚠ "
+local EXECUTOR_ERROR_PREFIX <const> = "\n⚠ "
 local SCHEDULE_TITLES = {
 	["Run schedule"] = true,
 	["Running schedule"] = true,
@@ -134,7 +134,7 @@ end
 function TurnEvents:tool(update)
 	local call_id = values.opt(update.toolCallId)
 	if not values.is_string(call_id) or call_id == "" then
-		return EMPTY
+		return nil
 	end
 	local record = self.tools[call_id]
 	local first = (record == nil)
@@ -147,6 +147,12 @@ function TurnEvents:tool(update)
 	end
 	if is_subagent_launch(record) then
 		self.subagent_calls[call_id] = true
+	end
+	local status = values.opt(update.status)
+	local is_completed = (status == "completed")
+	local is_failed = (status == "failed")
+	if not first and not is_completed and not is_failed then
+		return nil
 	end
 	local name = values.nonempty_string(values.opt(record.name))
 		or values.nonempty_string(values.opt(record.title))
@@ -188,22 +194,22 @@ function TurnEvents:tool(update)
 		name = name,
 		detail = detail,
 	}
-	local out = {}
-	if first then
-		out[#out + 1] = { type = "tool.started", call = call }
-	end
-	local status = values.opt(update.status)
-	if status == "completed" then
-		out[#out + 1] = { type = "tool.completed", call = call }
-	elseif status == "failed" then
+	local started = first and { type = "tool.started", call = call } or nil
+	local terminal = nil
+	if is_completed then
+		terminal = { type = "tool.completed", call = call }
+	elseif is_failed then
 		local err_msg = values.is_table(output) and values.opt(output.error) or nil
-		out[#out + 1] = {
+		terminal = {
 			type = "tool.failed",
 			call = call,
 			error_message = values.is_string(err_msg) and err_msg or nil,
 		}
 	end
-	return out
+	if started ~= nil then
+		return started, terminal
+	end
+	return terminal
 end
 
 local NON_RECOVERY_UPDATES = {
@@ -214,6 +220,8 @@ local NON_RECOVERY_UPDATES = {
 	session_info_update = true,
 }
 
+-- update projects a native ACP sessionUpdate into 0, 1, or 2 Harness event payloads
+-- via multi-return so hot token deltas avoid allocating a single-element wrapper array.
 function TurnEvents:update(data)
 	local event = values.opt(data.sessionUpdate)
 	local err_msg = executor_error(data)
@@ -229,14 +237,12 @@ function TurnEvents:update(data)
 				self.reply_open = true
 			end
 			return {
-				{
-					type = "content.delta",
-					kind = event == "agent_message_chunk" and "agent_message" or "reasoning_text",
-					text = content.text,
-				},
+				type = "content.delta",
+				kind = event == "agent_message_chunk" and "agent_message" or "reasoning_text",
+				text = content.text,
 			}
 		end
-		return EMPTY
+		return nil
 	elseif event == "plan" then
 		local entries = values.opt(data.entries)
 		local parts = {}
@@ -249,25 +255,23 @@ function TurnEvents:update(data)
 			end
 		end
 		return {
-			{
-				type = "content.delta",
-				kind = "plan",
-				text = table.concat(parts, "\n"),
-			},
+			type = "content.delta",
+			kind = "plan",
+			text = table.concat(parts, "\n"),
 		}
 	elseif event == "tool_call" or event == "tool_call_update" then
 		return self:tool(data)
 	elseif event == "usage_update" then
 		self.reply_open = false
 		self.usage.context_window = values.opt(data.size)
-		return { self.usage:event(nil) }
+		return self.usage:event(nil)
 	elseif event == "config_option_update" then
 		local model = events.current_option(data, "model")
 		if model ~= nil then
-			return { { type = "model.updated", model = model } }
+			return { type = "model.updated", model = model }
 		end
 	end
-	return EMPTY
+	return nil
 end
 
 return events

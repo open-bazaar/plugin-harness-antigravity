@@ -27,7 +27,8 @@ local SKILL_ROOTS = {
 	{ dir = "~/.gemini/antigravity-cli/builtin/skills", source = "system" },
 }
 
-local MAX_SKILL_HEADER_BYTES = 16 * 1024
+local MAX_SKILL_HEADER_BYTES <const> = 16 * 1024
+local SKILL_READ_OPTS = { max_bytes = MAX_SKILL_HEADER_BYTES }
 
 local function run_cli(workspace, args, timeout_ms)
 	local ok, proc = pcall(process.spawn, {
@@ -83,23 +84,15 @@ local function run_cli(workspace, args, timeout_ms)
 		exit_done = true
 		wake()
 	end)
-	local timed_out = false
 	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	local handle = bcn.timeout(budget, function()
-		if waiting then
-			timed_out = true
-			waiting = false
-			pcall(proc.kill, proc)
-			bcn.wakeup(co)
-		end
-	end)
 	if not (out_done and err_done and exit_done) then
 		waiting = true
-		bcn.wait(co)
+		if budget > 0 then
+			bcn.sleep(budget, co)
+		end
 		waiting = false
 	end
-	handle.cancel()
-	if timed_out then
+	if not (out_done and err_done and exit_done) then
 		pcall(proc.kill, proc)
 		error(errors.timeout("agy " .. tostring(args[1] or "") .. " timed out"), 0)
 	end
@@ -271,7 +264,7 @@ local function discover_skills(workspace)
 				local entry = entries[j]
 				if values.is_string(entry) and entry ~= "" and entry:byte(1) ~= 46 then
 					local skill_path = dir .. "/" .. entry .. "/SKILL.md"
-					local rok, raw = pcall(fs.read, skill_path, { max_bytes = MAX_SKILL_HEADER_BYTES })
+					local rok, raw = pcall(fs.read, skill_path, SKILL_READ_OPTS)
 					if rok and values.is_string(raw) then
 						local name, desc = inspection.parse_skill_frontmatter(raw)
 						if name ~= nil and not seen[name] then

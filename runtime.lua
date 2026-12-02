@@ -12,12 +12,18 @@ local values = require "values"
 local runtime_mod = {}
 
 local EMPTY = values.EMPTY
-local MAX_APPROVAL_DETAIL = 4000
-local DEFERRED_POLL_MS = 1000
-local DEFERRED_QUIET_MS = 500
-local POST_WORK_WAKE_GRACE_MS = 3000
-local DEFERRED_REPLY_TIMEOUT_MS = 900000
-local WATCH_POLL_MS = 400
+local MAX_APPROVAL_DETAIL <const> = 4000
+local DEFERRED_POLL_MS <const> = 1000
+local DEFERRED_QUIET_MS <const> = 500
+local POST_WORK_WAKE_GRACE_MS <const> = 3000
+local DEFERRED_REPLY_TIMEOUT_MS <const> = 900000
+local WATCH_POLL_MS <const> = 400
+
+local STARTED_PAYLOAD = { type = "started", event_name = "session/prompt" }
+local COMPLETED_PAYLOAD = { type = "completed", event_name = "session/prompt" }
+local CANCELLED_PROMPT_PAYLOAD = { type = "cancelled", event_name = "session/prompt" }
+local CANCELLED_REQUEST_PAYLOAD = { type = "cancelled", event_name = "session/cancel" }
+local CANCELLED_OUTCOME = { outcome = { outcome = "cancelled" } }
 
 local WATCH_CANDIDATES = {
 	"AGENTS.md",
@@ -51,21 +57,25 @@ local function approval_action(tool, arguments)
 end
 
 local function approval_details(params, tool, arguments, action)
-	local details = values.strip_nulls(params) or {}
+	-- Copy the top-level table so mutating approval fields never mutates
+	-- copy-on-write strip_nulls(params) / packet.params.
+	local details = values.copy_shallow(values.strip_nulls(params))
 	local kind = values.opt(tool.kind)
 	local name = values.opt(tool.name)
 	local title = values.opt(tool.title)
 	if kind == "execute" then
 		local command = values.is_table(arguments) and values.opt(arguments.CommandLine) or nil
-		if not values.is_string(command) or values.strip(command) == "" then
-			command = values.is_string(title) and title or nil
+		local trimmed_cmd = values.is_string(command) and values.strip(command) or ""
+		if trimmed_cmd == "" and values.is_string(title) then
+			trimmed_cmd = values.strip(title)
 		end
-		if values.is_string(command) and values.strip(command) ~= "" and details.command == nil then
-			details.command = values.truncate_chars(values.strip(command), MAX_APPROVAL_DETAIL, "…")
+		if trimmed_cmd ~= "" and details.command == nil then
+			details.command = values.truncate_chars(trimmed_cmd, MAX_APPROVAL_DETAIL, "…")
 		end
 		local cwd = values.is_table(arguments) and values.opt(arguments.Cwd) or nil
-		if values.is_string(cwd) and values.strip(cwd) ~= "" and details.cwd == nil then
-			details.cwd = values.strip(cwd)
+		local trimmed_cwd = values.is_string(cwd) and values.strip(cwd) or ""
+		if trimmed_cwd ~= "" and details.cwd == nil then
+			details.cwd = trimmed_cwd
 		end
 		local summary = values.is_table(arguments) and values.opt(arguments.toolSummary) or nil
 		if values.is_string(summary) then
@@ -77,8 +87,9 @@ local function approval_details(params, tool, arguments, action)
 		return details
 	end
 
-	if values.is_string(title) and values.strip(title) ~= "" and details.reason == nil then
-		details.reason = values.truncate_chars(values.strip(title), MAX_APPROVAL_DETAIL, "…")
+	local trimmed_title = values.is_string(title) and values.strip(title) or ""
+	if trimmed_title ~= "" and details.reason == nil then
+		details.reason = values.truncate_chars(trimmed_title, MAX_APPROVAL_DETAIL, "…")
 	end
 	local raw_input = nil
 	if name == "call_mcp_tool" then
@@ -92,8 +103,9 @@ local function approval_details(params, tool, arguments, action)
 			end
 		end
 	else
-		if values.is_string(name) and values.strip(name) ~= "" and details.tool_name == nil then
-			details.tool_name = values.strip(name)
+		local trimmed_name = values.is_string(name) and values.strip(name) or ""
+		if trimmed_name ~= "" and details.tool_name == nil then
+			details.tool_name = trimmed_name
 		end
 		raw_input = arguments
 	end
@@ -115,9 +127,6 @@ local function file_uri(path)
 		else
 			parts[#parts + 1] = bcn.url.quote(seg)
 		end
-	end
-	if s:sub(1, 1) == "/" then
-		return "file:///" .. table.concat(parts, "/")
 	end
 	return "file:///" .. table.concat(parts, "/")
 end
@@ -207,7 +216,7 @@ function Turn:send_raw(event)
 end
 
 function Turn:attach(model)
-	self:send_raw(self:build_event({ type = "started", event_name = "session/prompt" }, "session/prompt", nil))
+	self:send_raw(self:build_event(STARTED_PAYLOAD, "session/prompt", nil))
 	if model ~= nil then
 		self:send_raw(self:build_event({ type = "model.updated", model = model }, "session/prompt", nil))
 	end
@@ -226,6 +235,14 @@ function Turn:attach(model)
 end
 
 function Turn:build_event(payload, event_name, packet)
+	local raw = nil
+	if packet ~= nil and packet.raw ~= nil then
+		raw = packet.raw_clean
+		if raw == nil then
+			raw = values.strip_nulls(packet.raw)
+			packet.raw_clean = raw
+		end
+	end
 	return {
 		session_id = self.connection.session.id,
 		provider_session_id = self.connection.session.provider_thread_id,
@@ -234,7 +251,7 @@ function Turn:build_event(payload, event_name, packet)
 		provider_event = event_name,
 		occurred_at_ms = bcn.now(),
 		payload = payload,
-		raw = packet ~= nil and values.strip_nulls(packet.raw) or nil,
+		raw = raw,
 	}
 end
 
@@ -280,13 +297,14 @@ function Turn:close()
 		if self.pending_count > 0 or self.prompt_settled then
 			if self.connection.process ~= nil and self.connection.process:is_running() then
 				pcall(self.connection.process.send, self.connection.process, {
+					jsonrpc = "2.0",
 					method = "session/cancel",
 					params = { sessionId = self.connection.session.provider_thread_id },
 				})
 			end
 		end
 		if self.prompt_settled and self.pending_count == 0 then
-			self:finish({ type = "cancelled", event_name = "session/cancel" }, self.settled_packet)
+			self:finish(CANCELLED_REQUEST_PAYLOAD, self.settled_packet)
 			return
 		end
 		if self.attached and not self.eof_sent then
@@ -312,13 +330,19 @@ function Turn:on_prompt_submitted(identifier)
 end
 
 function Turn:handle_update(update, event_name, packet)
-	local had_outliving = self.events:has_outliving_tools()
-	local emitted = self.events:update(update)
-	for i = 1, #emitted do
-		self:emit(emitted[i], event_name, packet)
+	local is_tool_event = (event_name == "tool_call" or event_name == "tool_call_update")
+	local had_outliving = self.prompt_settled and is_tool_event and self.events:has_outliving_tools() or false
+	local ev1, ev2 = self.events:update(update)
+	if ev1 ~= nil then
+		self:emit(ev1, event_name, packet)
+		if ev2 ~= nil then
+			self:emit(ev2, event_name, packet)
+		end
 	end
-	for cid in pairs(self.events.subagent_calls) do
-		self.connection.subagent_calls[cid] = true
+	if is_tool_event then
+		for cid in pairs(self.events.subagent_calls) do
+			self.connection.subagent_calls[cid] = true
+		end
 	end
 	if not self.prompt_settled then
 		return
@@ -343,7 +367,7 @@ function Turn:handle_update(update, event_name, packet)
 		self.reply_inactivity_deadline_ms = nil
 		self.post_work_grace_deadline_ms = nil
 		self.quiet_deadline_ms = now + DEFERRED_QUIET_MS
-	elseif event_name == "tool_call" or event_name == "tool_call_update" then
+	elseif is_tool_event then
 		local now_outliving = self.events:has_outliving_tools()
 		if now_outliving then
 			self.quiet_deadline_ms = nil
@@ -468,7 +492,7 @@ function Turn:settle_loop()
 					if remaining > 0 then
 						self:wait_or_wake(math.min(DEFERRED_POLL_MS, remaining))
 					else
-						self:finish({ type = "completed", event_name = "session/prompt" }, packet)
+						self:finish(COMPLETED_PAYLOAD, packet)
 						return
 					end
 				elseif self.post_work_grace_deadline_ms ~= nil then
@@ -488,7 +512,7 @@ function Turn:settle_loop()
 						self.quiet_deadline_ms = nil
 					end
 				elseif not self.wake_flag then
-					self:finish({ type = "completed", event_name = "session/prompt" }, packet)
+					self:finish(COMPLETED_PAYLOAD, packet)
 					return
 				end
 			end
@@ -497,7 +521,7 @@ function Turn:settle_loop()
 	if not ok then
 		bcn.log.error("Antigravity deferred turn settlement failed: %s", tostring(err))
 		if self:still_settling() then
-			self:finish({ type = "completed", event_name = "session/prompt" }, self.settled_packet)
+			self:finish(COMPLETED_PAYLOAD, self.settled_packet)
 		end
 	end
 	self.settle_running = false
@@ -530,19 +554,25 @@ function Turn:reply(identifier, packet)
 		return
 	end
 
-	local keys = {}
-	for k in pairs(self.replies) do
-		keys[#keys + 1] = k
-	end
-	table.sort(keys)
-	local first = keys[1]
-	local final = self.replies[first]
-	for i = #keys, 1, -1 do
-		local k = keys[i]
-		local r = self.replies[k]
-		if k == first or r.error == nil or r.error.code ~= -32602 then
-			final = r
-			break
+	local k1, r1 = next(self.replies)
+	local final
+	if next(self.replies, k1) == nil then
+		final = r1
+	else
+		local keys = {}
+		for k in pairs(self.replies) do
+			keys[#keys + 1] = k
+		end
+		table.sort(keys)
+		local first = keys[1]
+		final = self.replies[first]
+		for i = #keys, 1, -1 do
+			local k = keys[i]
+			local r = self.replies[k]
+			if k == first or r.error == nil or r.error.code ~= -32602 then
+				final = r
+				break
+			end
 		end
 	end
 	if final.error ~= nil then
@@ -563,7 +593,7 @@ function Turn:reply(identifier, packet)
 	local reason = values.opt(val.stopReason)
 	if reason == "end_turn" then
 		if self.cancel_requested then
-			self:finish({ type = "cancelled", event_name = "session/prompt" }, final)
+			self:finish(CANCELLED_PROMPT_PAYLOAD, final)
 			return
 		end
 		self.prompt_settled = true
@@ -571,7 +601,7 @@ function Turn:reply(identifier, packet)
 		self.settled_packet = final
 		self:start_settle()
 	elseif reason == "cancelled" then
-		self:finish({ type = "cancelled", event_name = "session/prompt" }, final)
+		self:finish(CANCELLED_PROMPT_PAYLOAD, final)
 	elseif reason == "refusal" then
 		self:finish({
 			type = "failed",
@@ -684,17 +714,16 @@ function Connection:answer(packet)
 		error(errors.rpc("ACP client method is unavailable: " .. tostring(packet.method), -32601), 0)
 	end
 	local turn = self.turn
-	local cancelled = { outcome = { outcome = "cancelled" } }
 	if turn == nil
 		or turn.cancel_requested
 		or (turn.finished and not turn.completed)
 		or values.opt(packet.params.sessionId) ~= self.session.provider_thread_id then
-		return cancelled
+		return CANCELLED_OUTCOME
 	end
 
 	local raw_options = values.opt(packet.params.options)
 	if not values.is_table(raw_options) or not values.is_array(raw_options) then
-		return cancelled
+		return CANCELLED_OUTCOME
 	end
 	local options = {}
 	for i = 1, #raw_options do
@@ -738,10 +767,10 @@ function Connection:answer(packet)
 		}, turn.timeout_ms)
 		if not ok then
 			bcn.log.error("Could not handle Antigravity permission request %s: %s", tostring(packet.id), tostring(result))
-			return cancelled
+			return CANCELLED_OUTCOME
 		end
 		if turn.cancel_requested or (active_before and turn.finished) then
-			return cancelled
+			return CANCELLED_OUTCOME
 		end
 		if values.is_table(result) and values.opt(result.decision) == "approved" then
 			local scope = values.opt(result.scope) or "once"
@@ -749,7 +778,7 @@ function Connection:answer(packet)
 		end
 	end
 	if choice == nil then
-		return cancelled
+		return CANCELLED_OUTCOME
 	end
 	turn:note_approval_resolved()
 	return { outcome = { outcome = "selected", optionId = choice } }
@@ -774,6 +803,7 @@ function Connection:submit(turn, prompt)
 	local id = self.process:request_id()
 	turn:on_prompt_submitted(id)
 	local ok, err = pcall(self.process.send, self.process, {
+		jsonrpc = "2.0",
 		id = id,
 		method = "session/prompt",
 		params = {
@@ -961,22 +991,14 @@ function AntigravityHarness:close_connection(connection, timeout_ms)
 			end
 			local state = { co = coroutine.running(), waiting = true }
 			waiters[#waiters + 1] = state
-			local timer = nil
-			if wait_budget ~= nil then
-				timer = bcn.timeout(wait_budget, function()
-					if state.waiting then
-						state.waiting = false
-						bcn.wakeup(state.co)
-					end
-				end)
-			end
-			if state.waiting and not finished then
-				bcn.wait(state.co)
+			if not finished then
+				if wait_budget ~= nil then
+					bcn.sleep(wait_budget, state.co)
+				else
+					bcn.wait(state.co)
+				end
 			end
 			state.waiting = false
-			if timer ~= nil then
-				timer.cancel()
-			end
 			return finished
 		end,
 	}
@@ -986,14 +1008,18 @@ function AntigravityHarness:close_connection(connection, timeout_ms)
 end
 
 function AntigravityHarness:prune_closing()
-	local active = {}
-	for i = 1, #self.closing do
-		local task = self.closing[i]
+	local closing = self.closing
+	local w = 0
+	for i = 1, #closing do
+		local task = closing[i]
 		if not task.done() then
-			active[#active + 1] = task
+			w = w + 1
+			closing[w] = task
 		end
 	end
-	self.closing = active
+	for i = w + 1, #closing do
+		closing[i] = nil
+	end
 end
 
 function AntigravityHarness:open(request, session, usage, timeout_ms)

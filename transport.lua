@@ -129,26 +129,31 @@ function AcpProcess:wake_io_waiters()
 	end
 end
 
+local function write_line_locked(self, data)
+	if not self:is_running() then
+		error(errors.not_sent("The Antigravity ACP process is unavailable"), 0)
+	end
+	local ok = pcall(self.proc.write, self.proc, data .. "\n")
+	if ok then
+		if self.source ~= nil then
+			self.source:packet(data, "sent")
+		end
+		return
+	end
+	error(errors.disconnected("The Antigravity ACP input pipe closed"), 0)
+end
+
 function AcpProcess:send(message)
 	if not self:is_running() then
 		error(errors.not_sent("The Antigravity ACP process is unavailable"), 0)
 	end
-	local payload = values.copy_shallow(message)
-	payload.jsonrpc = "2.0"
+	local payload = message
+	if message.jsonrpc ~= "2.0" then
+		payload = values.copy_shallow(message)
+		payload.jsonrpc = "2.0"
+	end
 	local data = bcn.json.encode(payload)
-	return self.write_queue(function()
-		if not self:is_running() then
-			error(errors.not_sent("The Antigravity ACP process is unavailable"), 0)
-		end
-		local ok = pcall(self.proc.write, self.proc, data .. "\n")
-		if ok then
-			if self.source ~= nil then
-				self.source:packet(data, "sent")
-			end
-			return
-		end
-		error(errors.disconnected("The Antigravity ACP input pipe closed"), 0)
-	end)
+	return self.write_queue(write_line_locked, self, data)
 end
 
 function AcpProcess:request(method, params, timeout_ms)
@@ -163,6 +168,7 @@ function AcpProcess:request(method, params, timeout_ms)
 	}
 	self.waiting[id] = waiter
 	local send_ok, send_err = pcall(self.send, self, {
+		jsonrpc = "2.0",
 		id = id,
 		method = method,
 		params = params or EMPTY,
@@ -175,23 +181,16 @@ function AcpProcess:request(method, params, timeout_ms)
 	end
 	if not waiter.done then
 		local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
-		waiter.waiting = true
-		local handle = bcn.timeout(budget, function()
-			if not waiter.done then
-				waiter.done = true
-				waiter.ok = false
-				waiter.err = errors.timeout("Antigravity ACP request timed out: " .. tostring(method))
-				if waiter.waiting then
-					waiter.waiting = false
-					bcn.wakeup(waiter.co)
-				end
-			end
-		end)
-		if waiter.waiting and not waiter.done then
-			bcn.wait(waiter.co)
+		if budget > 0 then
+			waiter.waiting = true
+			bcn.sleep(budget, waiter.co)
+			waiter.waiting = false
 		end
-		waiter.waiting = false
-		handle.cancel()
+		if not waiter.done then
+			waiter.done = true
+			waiter.ok = false
+			waiter.err = errors.timeout("Antigravity ACP request timed out: " .. tostring(method))
+		end
 	end
 	if self.waiting[id] == waiter then
 		self.waiting[id] = nil
@@ -212,14 +211,14 @@ function AcpProcess:respond(packet, state)
 	end
 	local reply
 	if ok then
-		reply = { id = packet.id, result = result }
+		reply = { jsonrpc = "2.0", id = packet.id, result = result }
 	elseif errors.is(result, "RpcError") then
-		reply = { id = packet.id, error = { code = result.code or -32603, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = result.code or -32603, message = errors.message(result) } }
 	elseif errors.is(result, "ProtocolError") then
-		reply = { id = packet.id, error = { code = -32602, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = -32602, message = errors.message(result) } }
 	else
 		bcn.log.error("Antigravity ACP client request %s failed: %s", tostring(packet.id), errors.message(result))
-		reply = { id = packet.id, error = { code = -32603, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = -32603, message = errors.message(result) } }
 	end
 	if self:is_running() then
 		pcall(self.send, self, reply)
@@ -339,8 +338,8 @@ function AcpProcess:watch_loop()
 	if not ok then
 		code = -1
 	end
+	local co = coroutine.running()
 	while not (self.reader_done and self.errors_done) do
-		local co = coroutine.running()
 		self.io_waiters[#self.io_waiters + 1] = co
 		bcn.wait(co)
 	end
@@ -373,17 +372,10 @@ function AcpProcess:wait_exit(timeout_ms)
 	end
 	local state = { co = coroutine.running(), waiting = true }
 	self.exit_waiters[#self.exit_waiters + 1] = state
-	local handle = bcn.timeout(budget, function()
-		if state.waiting then
-			state.waiting = false
-			bcn.wakeup(state.co)
-		end
-	end)
-	if state.waiting and not self.exited then
-		bcn.wait(state.co)
+	if not self.exited then
+		bcn.sleep(budget, state.co)
 	end
 	state.waiting = false
-	handle.cancel()
 	return self.exited
 end
 
@@ -457,25 +449,20 @@ function AcpProcess:close(timeout_ms)
 			if self.close_done then
 				return true
 			end
+			local wait_budget = wait_ms ~= nil and values.clamp_timeout_ms(wait_ms, 0) or nil
+			if wait_budget ~= nil and wait_budget <= 0 then
+				return self.close_done
+			end
 			local state = { co = coroutine.running(), waiting = true }
 			self.close_waiters[#self.close_waiters + 1] = state
-			local handle = nil
-			if wait_ms ~= nil then
-				local wait_budget = values.clamp_timeout_ms(wait_ms, 0)
-				handle = bcn.timeout(wait_budget, function()
-					if state.waiting then
-						state.waiting = false
-						bcn.wakeup(state.co)
-					end
-				end)
-			end
-			if state.waiting and not self.close_done then
-				bcn.wait(state.co)
+			if not self.close_done then
+				if wait_budget ~= nil then
+					bcn.sleep(wait_budget, state.co)
+				else
+					bcn.wait(state.co)
+				end
 			end
 			state.waiting = false
-			if handle ~= nil then
-				handle.cancel()
-			end
 			return self.close_done
 		end,
 	}

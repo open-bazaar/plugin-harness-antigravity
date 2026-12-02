@@ -5,7 +5,8 @@ local values = require "values"
 
 local quota = {}
 
-local UNTOUCHED_RESET_TOLERANCE_MS = 60000
+local UNTOUCHED_RESET_TOLERANCE_MS <const> = 60000
+local QUOTA_ARGS = { "-p", "/usage", "--output-format", "json" }
 local WINDOW_UNITS = {
 	m = 1,
 	h = 60,
@@ -168,7 +169,7 @@ end
 function quota.read_account_quota(workspace, timeout_ms)
 	local ok, proc = pcall(process.spawn, {
 		command = "agy",
-		args = { "-p", "/usage", "--output-format", "json" },
+		args = QUOTA_ARGS,
 		dir = workspace,
 		env = values.EMPTY,
 	})
@@ -217,23 +218,15 @@ function quota.read_account_quota(workspace, timeout_ms)
 		exit_done = true
 		wake()
 	end)
-	local timed_out = false
 	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	local handle = bcn.timeout(budget, function()
-		if waiting then
-			timed_out = true
-			waiting = false
-			pcall(proc.kill, proc)
-			bcn.wakeup(co)
-		end
-	end)
 	if not (out_done and err_done and exit_done) then
 		waiting = true
-		bcn.wait(co)
+		if budget > 0 then
+			bcn.sleep(budget, co)
+		end
 		waiting = false
 	end
-	handle.cancel()
-	if timed_out then
+	if not (out_done and err_done and exit_done) then
 		pcall(proc.kill, proc)
 		return nil
 	end

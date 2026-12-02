@@ -9,18 +9,7 @@ local EVENT_NAMES = {
 	received = "harness.source.received",
 }
 
-local scratch_ctx = {}
 local scratch_payload = { provider = "antigravity" }
-
-local function fill_ctx(base)
-	for k in pairs(scratch_ctx) do
-		scratch_ctx[k] = nil
-	end
-	for k, v in pairs(base) do
-		scratch_ctx[k] = v
-	end
-	return scratch_ctx
-end
 
 local Source = {}
 Source.__index = Source
@@ -46,7 +35,6 @@ function Source:packet(data, direction)
 	local timestamp = bcn.now()
 	local observed = bcn.monotonic_ns()
 	self.sequence = self.sequence + 1
-	local ctx = fill_ctx(self.context)
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = self.sequence
@@ -54,12 +42,11 @@ function Source:packet(data, direction)
 	payload.data = data
 	payload.occurred_at_ms = timestamp
 	payload.monotonic_ns = observed
-	bcn.audit.publish(EVENT_NAMES[direction], ctx, payload, timestamp)
+	bcn.audit.publish(EVENT_NAMES[direction], self.context, payload, timestamp)
 	payload.data = nil
 end
 
 function Source:stderr(data)
-	local ctx = fill_ctx(self.context)
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = nil
@@ -67,7 +54,7 @@ function Source:stderr(data)
 	payload.data = data
 	payload.occurred_at_ms = nil
 	payload.monotonic_ns = nil
-	bcn.audit.publish("harness.source.stderr", ctx, payload)
+	bcn.audit.publish("harness.source.stderr", self.context, payload)
 	payload.data = nil
 end
 
