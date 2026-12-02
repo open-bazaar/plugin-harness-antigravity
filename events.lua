@@ -206,12 +206,20 @@ function TurnEvents:tool(update)
 	return out
 end
 
+local NON_RECOVERY_UPDATES = {
+	config_option_update = true,
+	usage_update = true,
+	available_commands_update = true,
+	current_mode_update = true,
+	session_info_update = true,
+}
+
 function TurnEvents:update(data)
 	local event = values.opt(data.sessionUpdate)
 	local err_msg = executor_error(data)
 	if err_msg ~= nil then
 		self.trailing_error = err_msg
-	elseif event ~= "config_option_update" then
+	elseif not NON_RECOVERY_UPDATES[event] then
 		self.trailing_error = nil
 	end
 	if event == "agent_message_chunk" or event == "agent_thought_chunk" then

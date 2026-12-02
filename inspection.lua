@@ -252,17 +252,25 @@ function inspection.parse_skill_frontmatter(content)
 	return name, desc
 end
 
-local function discover_skills()
+local function discover_skills(workspace)
 	local seen = {}
 	local out = {}
+	local ws_base = values.nonempty_string(workspace)
+	if ws_base ~= nil then
+		ws_base = ws_base:gsub("[/\\]+$", "")
+	end
 	for i = 1, #SKILL_ROOTS do
 		local spec = SKILL_ROOTS[i]
-		local ok, entries = pcall(fs.list, spec.dir)
+		local dir = spec.dir
+		if spec.source == "workspace" and ws_base ~= nil then
+			dir = ws_base .. "/" .. spec.dir
+		end
+		local ok, entries = pcall(fs.list, dir)
 		if ok and values.is_table(entries) then
 			for j = 1, #entries do
 				local entry = entries[j]
 				if values.is_string(entry) and entry ~= "" and entry:byte(1) ~= 46 then
-					local skill_path = spec.dir .. "/" .. entry .. "/SKILL.md"
+					local skill_path = dir .. "/" .. entry .. "/SKILL.md"
 					local rok, raw = pcall(fs.read, skill_path, { max_bytes = MAX_SKILL_HEADER_BYTES })
 					if rok and values.is_string(raw) then
 						local name, desc = inspection.parse_skill_frontmatter(raw)
@@ -342,7 +350,7 @@ function inspection.inspect(workspace, timeout_ms)
 			available = true,
 			version = version,
 			models = parse_models(listing),
-			skills = discover_skills(),
+			skills = discover_skills(workspace),
 			mcp_servers = read_mcp_servers(configured),
 			error = nil,
 		}

@@ -562,6 +562,10 @@ function Turn:reply(identifier, packet)
 	local val = transport.packet_value(final)
 	local reason = values.opt(val.stopReason)
 	if reason == "end_turn" then
+		if self.cancel_requested then
+			self:finish({ type = "cancelled", event_name = "session/prompt" }, final)
+			return
+		end
 		self.prompt_settled = true
 		self.settled_reason = "end_turn"
 		self.settled_packet = final
