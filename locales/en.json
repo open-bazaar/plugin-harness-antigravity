@@ -1,0 +1,6 @@
+{
+  "plugin.description": "Antigravity CLI (ACP) as an agent's harness.",
+  "options.model.description": "The model this runtime starts its sessions with.",
+  "options.effort.description": "How much the model reasons before it answers; the choices depend on the model.",
+  "options.api_key.description": "A Gemini API key for this runtime when the Antigravity CLI modelProvider is set to gemini; api_key_env names an environment variable holding it instead."
+}

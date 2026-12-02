@@ -1,0 +1,31 @@
+{
+  "scenarios": [
+    "mcp-once",
+    "bcc",
+    "full-access",
+    "recovery",
+    "refresh",
+    "background"
+  ],
+  "full_access_scenarios": ["full-access", "background"],
+  "api_key_env": "GEMINI_API_KEY",
+  "api_key_option": "api_key",
+  "model_option": "model",
+  "inspect_mcp_tool": true,
+  "mcp_prompt_tool": "mcp__test__get_value",
+  "mcp_tool_name": "call_mcp_tool",
+  "mcp_approval_action": "mcp__test__get_value",
+  "command_approval_action": "command_execution",
+  "approval_call_id_field": "toolCall.toolCallId",
+  "steer_input": "Reply with one short sentence.",
+  "process_match": ["--process-per-session"],
+  "process_env_key": "HOME",
+  "instruction_files": ["AGENTS.md", "GEMINI.md"],
+  "refresh_file": "GEMINI.md",
+  "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
+  "prepare_script": "tests/prepare-e2e.sh",
+  "verify_source_audit": true,
+  "verify_model_updated": "acp",
+  "command_detail_mode": "output_on_complete",
+  "verify_mcp_detail": true
+}
