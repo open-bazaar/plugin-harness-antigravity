@@ -197,90 +197,59 @@ local function read_mcp_servers(listing)
 	return bcn.json.array(servers)
 end
 
-local function unquote_yaml(s)
-	local trimmed = values.strip(s)
-	if #trimmed >= 2 then
-		local first = trimmed:byte(1)
-		local last = trimmed:byte(#trimmed)
-		if (first == 34 and last == 34) or (first == 39 and last == 39) then
-			return trimmed:sub(2, #trimmed - 1)
-		end
-	end
-	return trimmed
-end
-
--- parse_skill_frontmatter reads name and description from a SKILL.md YAML header.
+-- parse_skill_frontmatter extracts the YAML frontmatter block from a SKILL.md
+-- document and decodes it with the host YAML parser.
 function inspection.parse_skill_frontmatter(content)
 	if not values.is_string(content) then
 		return nil, nil
+	end
+	if content:sub(1, 3) == "\239\187\191" then
+		content = content:sub(4)
 	end
 	local first_nl = content:find("\n", 1, true)
 	if first_nl == nil then
 		return nil, nil
 	end
-	if values.strip(content:sub(1, first_nl - 1)) ~= "---" then
+	local opening = content:sub(1, first_nl - 1)
+	if opening:byte(#opening) == 13 then
+		opening = opening:sub(1, #opening - 1)
+	end
+	if not opening:match("^%-%-%-[ \t]*$") then
 		return nil, nil
 	end
-	local name, description = nil, nil
-	local block_key = nil
-	local block_fold = true
-	local block_lines = nil
-	local pos = first_nl + 1
+	local body_start = first_nl + 1
+	local pos = body_start
 	local n = #content
-
-	local function finish_block()
-		if block_key == "description" and block_lines ~= nil then
-			description = values.strip(table.concat(block_lines, block_fold and " " or "\n"))
-		elseif block_key == "name" and block_lines ~= nil then
-			name = values.strip(table.concat(block_lines, " "))
-		end
-		block_key = nil
-		block_lines = nil
-	end
-
+	local close_pos = nil
 	while pos <= n do
 		local nl = content:find("\n", pos, true)
-		local line = nl ~= nil and content:sub(pos, nl - 1) or content:sub(pos)
+		local line_end = nl ~= nil and (nl - 1) or n
+		local line = content:sub(pos, line_end)
 		if line:byte(#line) == 13 then
 			line = line:sub(1, #line - 1)
 		end
-		pos = nl ~= nil and (nl + 1) or (n + 1)
-		local stripped = values.strip(line)
-		if stripped == "---" then
-			finish_block()
+		if line:match("^%-%-%-[ \t]*$") or line:match("^%.%.%.[ \t]*$") then
+			close_pos = pos - 1
 			break
 		end
-		if block_key ~= nil then
-			local first = line:byte(1)
-			if stripped == "" or first == 32 or first == 9 then
-				if stripped ~= "" then
-					block_lines[#block_lines + 1] = stripped
-				end
-				goto continue
-			else
-				finish_block()
-			end
+		if nl == nil then
+			break
 		end
-		local k, rest = line:match("^([A-Za-z0-9_%-]+):(.*)$")
-		if k ~= nil then
-			local val = values.strip(rest)
-			if val == ">" or val == ">-" or val == ">+" or val == "|" or val == "|-" or val == "|+" then
-				block_key = k
-				block_fold = (val:byte(1) == 62) -- '>'
-				block_lines = {}
-			elseif k == "name" then
-				name = unquote_yaml(val)
-			elseif k == "description" then
-				description = unquote_yaml(val)
-			end
-		end
-		::continue::
+		pos = nl + 1
 	end
-	finish_block()
+	if close_pos == nil then
+		return nil, nil
+	end
+	local ok, meta = pcall(bcn.yaml.decode, content:sub(body_start, close_pos))
+	if not ok or not values.is_table(meta) then
+		return nil, nil
+	end
+	local name = values.is_string(meta.name) and values.strip(meta.name) or nil
 	if name == nil or name == "" then
 		return nil, nil
 	end
-	return name, description or ""
+	local desc = values.is_string(meta.description) and values.strip(meta.description) or ""
+	return name, desc
 end
 
 local function discover_skills()

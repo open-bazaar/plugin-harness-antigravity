@@ -285,6 +285,10 @@ function Turn:close()
 				})
 			end
 		end
+		if self.prompt_settled and self.pending_count == 0 then
+			self:finish({ type = "cancelled", event_name = "session/cancel" }, self.settled_packet)
+			return
+		end
 		if self.attached and not self.eof_sent then
 			self.eof_sent = true
 			self:send_raw(nil)
@@ -830,6 +834,12 @@ function AntigravityHarness:start_watch(session_id, connection)
 				size = st.size,
 				modified_ms = st.modified_ms,
 			}
+		else
+			watched[#watched + 1] = {
+				path = path,
+				size = nil,
+				modified_ms = nil,
+			}
 		end
 	end
 	if #watched == 0 then
@@ -885,13 +895,87 @@ function AntigravityHarness:close_connection(connection, timeout_ms)
 		return nil
 	end
 	local budget = values.clamp_timeout_ms(timeout_ms, self.shutdown_timeout_ms)
-	if budget > 0 and connection.process:is_running() and connection.session.provider_thread_id ~= nil then
-		local close_budget = math.min(budget, 5000)
-		pcall(connection.process.request, connection.process, "session/close", {
-			sessionId = connection.session.provider_thread_id,
-		}, close_budget)
+	local proc = connection.process
+	local provider_thread_id = connection.session.provider_thread_id
+	local finished = false
+	local forced = false
+	local proc_task = nil
+	local waiters = {}
+	local function signal_done()
+		if finished then
+			return
+		end
+		finished = true
+		local pending = waiters
+		waiters = {}
+		for i = 1, #pending do
+			local w = pending[i]
+			if w.waiting then
+				w.waiting = false
+				bcn.wakeup(w.co)
+			end
+		end
 	end
-	local task = connection.process:close(budget)
+	bcn.fork(function()
+		pcall(function()
+			local deadline = bcn.monotonic_ms() + budget
+			if not forced and budget > 0 and proc:is_running() and provider_thread_id ~= nil then
+				local close_budget = math.min(budget, 5000)
+				pcall(proc.request, proc, "session/close", {
+					sessionId = provider_thread_id,
+				}, close_budget)
+			end
+			local remaining = forced and 0 or math.max(0, deadline - bcn.monotonic_ms())
+			if proc_task == nil then
+				proc_task = proc:close(remaining)
+			end
+			if forced then
+				proc_task.force()
+			end
+			proc_task.wait(nil)
+		end)
+		signal_done()
+	end)
+	local task = {
+		done = function()
+			return finished
+		end,
+		force = function()
+			forced = true
+			if proc_task == nil then
+				proc_task = proc:close(0)
+			end
+			proc_task.force()
+		end,
+		wait = function(wait_ms)
+			if finished then
+				return true
+			end
+			local wait_budget = wait_ms ~= nil and values.clamp_timeout_ms(wait_ms, 0) or nil
+			if wait_budget ~= nil and wait_budget <= 0 then
+				return false
+			end
+			local state = { co = coroutine.running(), waiting = true }
+			waiters[#waiters + 1] = state
+			local timer = nil
+			if wait_budget ~= nil then
+				timer = bcn.timeout(wait_budget, function()
+					if state.waiting then
+						state.waiting = false
+						bcn.wakeup(state.co)
+					end
+				end)
+			end
+			if state.waiting and not finished then
+				bcn.wait(state.co)
+			end
+			state.waiting = false
+			if timer ~= nil then
+				timer.cancel()
+			end
+			return finished
+		end,
+	}
 	connection.close_task = task
 	self.closing[#self.closing + 1] = task
 	return task
@@ -1258,15 +1342,16 @@ function AntigravityHarness:aclose()
 		return
 	end
 	self.stopping = true
+	local deadline = bcn.monotonic_ms() + self.shutdown_timeout_ms
 	for _, connection in pairs(self.sessions) do
-		self:close_connection(connection, self.shutdown_timeout_ms)
+		local remaining = math.max(0, deadline - bcn.monotonic_ms())
+		self:close_connection(connection, remaining)
 	end
 	self.sessions = {}
 	self:prune_closing()
 	if #self.closing == 0 then
 		return
 	end
-	local deadline = bcn.monotonic_ms() + self.shutdown_timeout_ms
 	for i = 1, #self.closing do
 		local task = self.closing[i]
 		local remaining = deadline - bcn.monotonic_ms()
