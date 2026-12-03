@@ -42,7 +42,7 @@ local function read_json_file(path)
 		return nil
 	end
 	local dec_ok, parsed = pcall(bcn.json.decode, raw)
-	if not dec_ok or not values.is_table(parsed) or values.is_array(parsed) then
+	if not dec_ok or not values.is_table(parsed) or bcn.json.is_array(parsed) then
 		return nil
 	end
 	return parsed
@@ -192,10 +192,13 @@ local function has_unread_high_priority_message(session_id)
 	end
 	local receipts = {}
 	local read_path = dir .. "/read.json"
-	local stat_ok = pcall(fs.stat, read_path)
-	if stat_ok then
-		local raw_receipts = read_json_file(read_path)
-		if raw_receipts == nil then
+	local read_ok, raw = pcall(fs.read, read_path, READ_JSON_OPTS)
+	if read_ok then
+		if not values.is_string(raw) or raw == "" then
+			return false
+		end
+		local dec_ok, raw_receipts = pcall(bcn.json.decode, raw)
+		if not dec_ok or not values.is_table(raw_receipts) or bcn.json.is_array(raw_receipts) then
 			return false
 		end
 		for k, v in pairs(raw_receipts) do
@@ -203,6 +206,8 @@ local function has_unread_high_priority_message(session_id)
 				receipts[k] = v
 			end
 		end
+	elseif type(raw) ~= "table" or raw.code ~= "not_found" then
+		return false
 	end
 	for i = 1, #names do
 		local name = names[i]
@@ -249,18 +254,18 @@ local function read_last_transcript_step(session_id)
 				return nil
 			end
 		else
-			local trimmed = end_pos == #chunk and chunk or chunk:sub(1, end_pos)
 			local nl = nil
-			for pos = #trimmed, 1, -1 do
-				if trimmed:byte(pos) == 10 then
+			for pos = end_pos, 1, -1 do
+				if chunk:byte(pos) == 10 then
 					nl = pos
 					break
 				end
 			end
 			if nl ~= nil or size <= cap then
-				local line = nl ~= nil and trimmed:sub(nl + 1) or trimmed
+				local line = nl ~= nil and chunk:sub(nl + 1, end_pos)
+					or (end_pos == #chunk and chunk or chunk:sub(1, end_pos))
 				local dec_ok, parsed = pcall(bcn.json.decode, line)
-				if dec_ok and values.is_table(parsed) and not values.is_array(parsed) then
+				if dec_ok and values.is_table(parsed) and not bcn.json.is_array(parsed) then
 					return parsed
 				end
 				return nil

@@ -18,7 +18,7 @@ local function clean_label(v)
 	if not values.is_string(v) then
 		return nil
 	end
-	local s = values.strip(v)
+	local s = bcn.text.trim(v)
 	return s ~= "" and s or nil
 end
 
@@ -91,7 +91,7 @@ local function by_duration(a, b)
 end
 
 function quota.parse_report(raw, observed_at_ms)
-	if not values.is_string(raw) or values.strip(raw) == "" then
+	if not values.is_string(raw) or bcn.text.is_blank(raw) then
 		return nil
 	end
 	local ok, report = pcall(bcn.json.decode, raw)
@@ -135,7 +135,7 @@ function quota.parse_report(raw, observed_at_ms)
 					local bucket = buckets[bi]
 					if values.is_table(bucket) and values.opt(bucket.disabled) ~= true then
 						local frac = values.opt(bucket.remaining_fraction)
-						if values.is_number(frac) and not values.is_bool(frac) then
+						if values.is_number(frac) then
 							local dur = bucket_duration_minutes(bucket)
 							local clamped = math.max(0.0, math.min(1.0, frac)) * 100.0
 							local label = group_name
@@ -167,74 +167,17 @@ function quota.parse_report(raw, observed_at_ms)
 end
 
 function quota.read_account_quota(workspace, timeout_ms)
-	local ok, proc = pcall(process.spawn, {
+	local ok, res = pcall(process.run, {
 		command = "agy",
 		args = QUOTA_ARGS,
 		dir = workspace,
 		env = values.EMPTY,
+		timeout_ms = values.clamp_timeout_ms(timeout_ms, 60000),
 	})
-	if not ok then
+	if not ok or res.code ~= 0 then
 		return nil
 	end
-	pcall(proc.close_stdin, proc)
-	local stdout_parts = {}
-	local out_done, err_done, exit_done = false, false, false
-	local exit_code = nil
-	local co = coroutine.running()
-	local waiting = false
-	local function wake()
-		if waiting and out_done and err_done and exit_done then
-			waiting = false
-			bcn.wakeup(co)
-		end
-	end
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_line()
-				if line == nil then
-					break
-				end
-				stdout_parts[#stdout_parts + 1] = line
-			end
-		end)
-		out_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				if proc:read_error_line() == nil then
-					break
-				end
-			end
-		end)
-		err_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		local wok, code = pcall(proc.wait, proc)
-		exit_code = wok and code or -1
-		exit_done = true
-		wake()
-	end)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	if not (out_done and err_done and exit_done) then
-		waiting = true
-		if budget > 0 then
-			bcn.sleep(budget, co)
-		end
-		waiting = false
-	end
-	if not (out_done and err_done and exit_done) then
-		pcall(proc.kill, proc)
-		return nil
-	end
-	local observed_at_ms = bcn.now()
-	if exit_code ~= 0 then
-		return nil
-	end
-	return quota.parse_report(table.concat(stdout_parts), observed_at_ms)
+	return quota.parse_report(res.stdout or "", bcn.now())
 end
 
 return quota

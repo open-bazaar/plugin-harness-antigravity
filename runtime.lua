@@ -17,7 +17,6 @@ local DEFERRED_POLL_MS <const> = 1000
 local DEFERRED_QUIET_MS <const> = 500
 local POST_WORK_WAKE_GRACE_MS <const> = 3000
 local DEFERRED_REPLY_TIMEOUT_MS <const> = 900000
-local WATCH_POLL_MS <const> = 400
 
 local STARTED_PAYLOAD = { type = "started", event_name = "session/prompt" }
 local COMPLETED_PAYLOAD = { type = "completed", event_name = "session/prompt" }
@@ -59,76 +58,75 @@ end
 local function approval_details(params, tool, arguments, action)
 	-- Copy the top-level table so mutating approval fields never mutates
 	-- copy-on-write strip_nulls(params) / packet.params.
-	local details = values.copy_shallow(values.strip_nulls(params))
+	local details = values.copy_shallow(bcn.json.strip_nulls(params))
 	local kind = values.opt(tool.kind)
 	local name = values.opt(tool.name)
 	local title = values.opt(tool.title)
 	if kind == "execute" then
-		local command = values.is_table(arguments) and values.opt(arguments.CommandLine) or nil
-		local trimmed_cmd = values.is_string(command) and values.strip(command) or ""
-		if trimmed_cmd == "" and values.is_string(title) then
-			trimmed_cmd = values.strip(title)
+		if details.command == nil then
+			local command = values.is_table(arguments) and values.opt(arguments.CommandLine) or nil
+			local trimmed_cmd = values.is_string(command) and bcn.text.trim(command) or ""
+			if trimmed_cmd == "" and values.is_string(title) then
+				trimmed_cmd = bcn.text.trim(title)
+			end
+			if trimmed_cmd ~= "" then
+				details.command = values.truncate_chars(trimmed_cmd, MAX_APPROVAL_DETAIL, "…")
+			end
 		end
-		if trimmed_cmd ~= "" and details.command == nil then
-			details.command = values.truncate_chars(trimmed_cmd, MAX_APPROVAL_DETAIL, "…")
+		if details.cwd == nil then
+			local cwd = values.is_table(arguments) and values.opt(arguments.Cwd) or nil
+			local trimmed_cwd = values.is_string(cwd) and bcn.text.trim(cwd) or ""
+			if trimmed_cwd ~= "" then
+				details.cwd = trimmed_cwd
+			end
 		end
-		local cwd = values.is_table(arguments) and values.opt(arguments.Cwd) or nil
-		local trimmed_cwd = values.is_string(cwd) and values.strip(cwd) or ""
-		if trimmed_cwd ~= "" and details.cwd == nil then
-			details.cwd = trimmed_cwd
-		end
-		local summary = values.is_table(arguments) and values.opt(arguments.toolSummary) or nil
-		if values.is_string(summary) then
-			local trimmed = values.strip(summary)
-			if trimmed ~= "" and trimmed ~= details.command and details.reason == nil then
-				details.reason = values.truncate_chars(trimmed, MAX_APPROVAL_DETAIL, "…")
+		if details.reason == nil then
+			local summary = values.is_table(arguments) and values.opt(arguments.toolSummary) or nil
+			if values.is_string(summary) then
+				local trimmed = bcn.text.trim(summary)
+				if trimmed ~= "" and trimmed ~= details.command then
+					details.reason = values.truncate_chars(trimmed, MAX_APPROVAL_DETAIL, "…")
+				end
 			end
 		end
 		return details
 	end
 
-	local trimmed_title = values.is_string(title) and values.strip(title) or ""
-	if trimmed_title ~= "" and details.reason == nil then
-		details.reason = values.truncate_chars(trimmed_title, MAX_APPROVAL_DETAIL, "…")
+	if details.reason == nil and values.is_string(title) then
+		local trimmed_title = bcn.text.trim(title)
+		if trimmed_title ~= "" then
+			details.reason = values.truncate_chars(trimmed_title, MAX_APPROVAL_DETAIL, "…")
+		end
 	end
 	local raw_input = nil
 	if name == "call_mcp_tool" then
 		if details.tool_name == nil then
 			details.tool_name = action
 		end
-		if values.is_table(arguments) then
+		if details.tool_input == nil and values.is_table(arguments) then
 			raw_input = values.opt(arguments.Arguments)
 			if raw_input == nil then
 				raw_input = arguments
 			end
 		end
 	else
-		local trimmed_name = values.is_string(name) and values.strip(name) or ""
-		if trimmed_name ~= "" and details.tool_name == nil then
-			details.tool_name = trimmed_name
+		if details.tool_name == nil and values.is_string(name) then
+			local trimmed_name = bcn.text.trim(name)
+			if trimmed_name ~= "" then
+				details.tool_name = trimmed_name
+			end
 		end
-		raw_input = arguments
+		if details.tool_input == nil then
+			raw_input = arguments
+		end
 	end
 	if raw_input ~= nil then
 		local ok, encoded = pcall(bcn.json.encode, raw_input)
-		if ok and values.is_string(encoded) and encoded ~= "" and details.tool_input == nil then
+		if ok and values.is_string(encoded) and encoded ~= "" then
 			details.tool_input = values.truncate_chars(encoded, MAX_APPROVAL_DETAIL, "…")
 		end
 	end
 	return details
-end
-
-local function file_uri(path)
-	local s = tostring(path or ""):gsub("\\", "/")
-	local parts = {}
-	for seg in s:gmatch("[^/]+") do
-		if #parts == 0 and seg:match("^[A-Za-z]:$") then
-			parts[#parts + 1] = seg
-		else
-			parts[#parts + 1] = bcn.url.quote(seg)
-		end
-	end
-	return "file:///" .. table.concat(parts, "/")
 end
 
 local function attachment_block(attachment)
@@ -151,7 +149,7 @@ local function attachment_block(attachment)
 		}
 	end
 	local resource = {
-		uri = file_uri(path),
+		uri = bcn.path.to_file_uri(path),
 		mimeType = mime,
 	}
 	if values.starts_with(mime, "text/") then
@@ -239,7 +237,7 @@ function Turn:build_event(payload, event_name, packet)
 	if packet ~= nil and packet.raw ~= nil then
 		raw = packet.raw_clean
 		if raw == nil then
-			raw = values.strip_nulls(packet.raw)
+			raw = bcn.json.strip_nulls(packet.raw)
 			packet.raw_clean = raw
 		end
 	end
@@ -654,7 +652,7 @@ local function new_connection(owner, request, session, usage)
 		active_commands = {}, -- toolCallId -> true
 		background_task_ids = {}, -- task_id -> true
 		watch_stopped = false,
-		watch_co = nil,
+		watcher = nil,
 		close_task = nil,
 	}, Connection)
 end
@@ -722,7 +720,7 @@ function Connection:answer(packet)
 	end
 
 	local raw_options = values.opt(packet.params.options)
-	if not values.is_table(raw_options) or not values.is_array(raw_options) then
+	if not values.is_table(raw_options) or not bcn.json.is_array(raw_options) then
 		return CANCELLED_OUTCOME
 	end
 	local options = {}
@@ -751,8 +749,8 @@ function Connection:answer(packet)
 		local tool = values.is_table(raw_tool) and raw_tool or EMPTY
 		local raw_input = values.opt(tool.rawInput)
 		local raw_args = values.opt(tool.args)
-		local arguments = (values.is_table(raw_input) and not values.is_array(raw_input)) and raw_input
-			or ((values.is_table(raw_args) and not values.is_array(raw_args)) and raw_args or nil)
+		local arguments = (values.is_table(raw_input) and not bcn.json.is_array(raw_input)) and raw_input
+			or ((values.is_table(raw_args) and not bcn.json.is_array(raw_args)) and raw_args or nil)
 		local action = approval_action(tool, arguments)
 		local details = approval_details(packet.params, tool, arguments, action)
 		local active_before = not turn.finished
@@ -850,10 +848,10 @@ function AntigravityHarness:stop_watch(connection)
 		return
 	end
 	connection.watch_stopped = true
-	if connection.watch_co ~= nil then
-		local co = connection.watch_co
-		connection.watch_co = nil
-		bcn.wakeup(co)
+	local watcher = connection.watcher
+	connection.watcher = nil
+	if watcher ~= nil then
+		pcall(watcher.close, watcher)
 	end
 end
 
@@ -865,66 +863,37 @@ local function resolve_watch_path(workspace, candidate)
 	if ws_base == nil then
 		return candidate
 	end
-	local trimmed = ws_base:gsub("[/\\]+$", "")
-	if trimmed == "" then
-		return "/" .. candidate
-	end
-	return trimmed .. "/" .. candidate
+	return bcn.path.join(ws_base, candidate)
 end
 
 function AntigravityHarness:start_watch(session_id, connection)
 	local workspace = values.is_table(connection.request) and values.opt(connection.request.workspace) or nil
-	local watched = {}
+	local paths = {}
 	for i = 1, #WATCH_CANDIDATES do
-		local path = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
-		local ok, st = pcall(fs.stat, path)
-		if ok and values.is_table(st) and not st.dir then
-			watched[#watched + 1] = {
-				path = path,
-				size = st.size,
-				modified_ms = st.modified_ms,
-			}
-		else
-			watched[#watched + 1] = {
-				path = path,
-				size = nil,
-				modified_ms = nil,
-			}
-		end
+		paths[i] = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
 	end
-	if #watched == 0 then
+	local ok, watcher = pcall(fs.watch, paths)
+	if not ok or watcher == nil then
 		return
 	end
+	if connection.watch_stopped or self.stopping then
+		pcall(watcher.close, watcher)
+		return
+	end
+	connection.watcher = watcher
 	bcn.fork(function()
-		local co = coroutine.running()
-		connection.watch_co = co
 		while not connection.watch_stopped and not self.stopping do
-			bcn.sleep(WATCH_POLL_MS, co)
-			if connection.watch_stopped or self.stopping then
+			local next_ok, path, kind = pcall(watcher.next, watcher)
+			if not next_ok or path == nil then
 				break
 			end
-			local changed = false
-			for i = 1, #watched do
-				local entry = watched[i]
-				local ok, st = pcall(fs.stat, entry.path)
-				if not ok or not values.is_table(st) or st.dir then
-					if entry.size ~= nil or entry.modified_ms ~= nil then
-						entry.size = nil
-						entry.modified_ms = nil
-						changed = true
-					end
-				elseif st.size ~= entry.size or st.modified_ms ~= entry.modified_ms then
-					entry.size = st.size
-					entry.modified_ms = st.modified_ms
-					changed = true
-				end
-			end
-			if changed and not connection.watch_stopped and not self.stopping then
+			if kind ~= "error" and not connection.watch_stopped and not self.stopping then
 				bcn.send(self.agent_address, "harness_expire", session_id)
 			end
 		end
-		if connection.watch_co == co then
-			connection.watch_co = nil
+		pcall(watcher.close, watcher)
+		if connection.watcher == watcher then
+			connection.watcher = nil
 		end
 	end)
 end

@@ -101,7 +101,7 @@ local function executor_error(data)
 	end
 	local text = values.opt(content.text)
 	if values.is_string(text) and values.starts_with(text, EXECUTOR_ERROR_PREFIX) and values.ends_with(text, "\n") then
-		local message = values.strip(text:sub(#EXECUTOR_ERROR_PREFIX + 1, #text - 1))
+		local message = bcn.text.trim(text:sub(#EXECUTOR_ERROR_PREFIX + 1, #text - 1))
 		if message ~= "" then
 			return message
 		end
@@ -161,12 +161,12 @@ function TurnEvents:tool(update)
 	local arguments = values.opt(record.rawInput)
 	local output = values.opt(record.rawOutput)
 	local detail
-	if name == "call_mcp_tool" and values.is_table(arguments) and not values.is_array(arguments) then
+	if name == "call_mcp_tool" and values.is_table(arguments) and not bcn.json.is_array(arguments) then
 		detail = {
 			kind = "mcp",
 			server = values.opt(arguments.ServerName),
 			tool = values.opt(arguments.ToolName),
-			arguments = values.strip_nulls(arguments.Arguments),
+			arguments = bcn.json.strip_nulls(arguments.Arguments),
 			result = values.is_string(output) and output or nil,
 		}
 	elseif values.opt(record.kind) == "execute"
@@ -185,8 +185,8 @@ function TurnEvents:tool(update)
 		detail = {
 			kind = "other",
 			name = name,
-			input = values.strip_nulls(arguments),
-			output = values.strip_nulls(output),
+			input = bcn.json.strip_nulls(arguments),
+			output = bcn.json.strip_nulls(output),
 		}
 	end
 	local call = {

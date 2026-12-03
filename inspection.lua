@@ -31,76 +31,25 @@ local MAX_SKILL_HEADER_BYTES <const> = 16 * 1024
 local SKILL_READ_OPTS = { max_bytes = MAX_SKILL_HEADER_BYTES }
 
 local function run_cli(workspace, args, timeout_ms)
-	local ok, proc = pcall(process.spawn, {
+	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local ok, res = pcall(process.run, {
 		command = "agy",
 		args = args,
 		dir = workspace,
 		env = values.EMPTY,
+		timeout_ms = budget,
 	})
 	if not ok then
-		error(errors.os_error(errors.message(proc), errors.io_code(proc)), 0)
-	end
-	pcall(proc.close_stdin, proc)
-	local stdout_parts, stderr_parts = {}, {}
-	local out_done, err_done, exit_done = false, false, false
-	local exit_code = nil
-	local co = coroutine.running()
-	local waiting = false
-	local function wake()
-		if waiting and out_done and err_done and exit_done then
-			waiting = false
-			bcn.wakeup(co)
+		if errors.io_code(res) == "timeout" then
+			error(errors.timeout("agy " .. tostring(args[1] or "") .. " timed out"), 0)
 		end
+		error(errors.os_error(errors.message(res), errors.io_code(res)), 0)
 	end
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_line()
-				if line == nil then
-					break
-				end
-				stdout_parts[#stdout_parts + 1] = line
-			end
-		end)
-		out_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_error_line()
-				if line == nil then
-					break
-				end
-				stderr_parts[#stderr_parts + 1] = line
-			end
-		end)
-		err_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		local wok, code = pcall(proc.wait, proc)
-		exit_code = wok and code or -1
-		exit_done = true
-		wake()
-	end)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	if not (out_done and err_done and exit_done) then
-		waiting = true
-		if budget > 0 then
-			bcn.sleep(budget, co)
-		end
-		waiting = false
+	if res.code ~= 0 then
+		local stderr_text = bcn.text.trim(res.stderr or "")
+		error(errors.os_error(stderr_text ~= "" and stderr_text or ("agy exited " .. tostring(res.code))), 0)
 	end
-	if not (out_done and err_done and exit_done) then
-		pcall(proc.kill, proc)
-		error(errors.timeout("agy " .. tostring(args[1] or "") .. " timed out"), 0)
-	end
-	if exit_code ~= 0 then
-		local stderr_text = values.strip(table.concat(stderr_parts))
-		error(errors.os_error(stderr_text ~= "" and stderr_text or ("agy exited " .. tostring(exit_code))), 0)
-	end
-	return values.strip(table.concat(stdout_parts))
+	return bcn.text.trim(res.stdout or "")
 end
 
 local function split_columns(line)
@@ -125,7 +74,7 @@ local function read_mcp_servers(listing)
 	local configured = {}
 	local order = {}
 	for line in listing:gmatch("[^\r\n]+") do
-		local trimmed = values.strip(line)
+		local trimmed = bcn.text.trim(line)
 		local cols = split_columns(trimmed)
 		if #cols == 4 and (cols[3] == "enabled" or cols[3] == "disabled") then
 			if configured[cols[1]] == nil then
@@ -165,8 +114,8 @@ local function read_mcp_servers(listing)
 									list[#list + 1] = {
 										name = schema.name,
 										description = values.is_string(desc) and desc or nil,
-										input_schema = (values.is_table(params) and not values.is_array(params))
-											and values.strip_nulls(params) or nil,
+										input_schema = (values.is_table(params) and not bcn.json.is_array(params))
+											and bcn.json.strip_nulls(params) or nil,
 									}
 								end
 							end
@@ -237,11 +186,11 @@ function inspection.parse_skill_frontmatter(content)
 	if not ok or not values.is_table(meta) then
 		return nil, nil
 	end
-	local name = values.is_string(meta.name) and values.strip(meta.name) or nil
+	local name = values.is_string(meta.name) and bcn.text.trim(meta.name) or nil
 	if name == nil or name == "" then
 		return nil, nil
 	end
-	local desc = values.is_string(meta.description) and values.strip(meta.description) or ""
+	local desc = values.is_string(meta.description) and bcn.text.trim(meta.description) or ""
 	return name, desc
 end
 
@@ -249,14 +198,11 @@ local function discover_skills(workspace)
 	local seen = {}
 	local out = {}
 	local ws_base = values.nonempty_string(workspace)
-	if ws_base ~= nil then
-		ws_base = ws_base:gsub("[/\\]+$", "")
-	end
 	for i = 1, #SKILL_ROOTS do
 		local spec = SKILL_ROOTS[i]
 		local dir = spec.dir
 		if spec.source == "workspace" and ws_base ~= nil then
-			dir = ws_base .. "/" .. spec.dir
+			dir = bcn.path.join(ws_base, spec.dir)
 		end
 		local ok, entries = pcall(fs.list, dir)
 		if ok and values.is_table(entries) then
@@ -290,7 +236,7 @@ local function parse_models(listing)
 	for line in listing:gmatch("[^\r\n]+") do
 		local id, name = line:match("^(%S+)%s+(.+)$")
 		if id ~= nil and name ~= nil then
-			name = values.strip(name)
+			name = bcn.text.trim(name)
 			local base, suffix = id:match("^(.+)%-([^%-]+)$")
 			if base ~= nil and EFFORT_SUFFIXES[suffix] then
 				id = base

@@ -9,7 +9,7 @@ local transport = {}
 local EMPTY = values.EMPTY
 
 local function validate_packet(raw)
-	if not values.is_table(raw) or values.is_array(raw) then
+	if not values.is_table(raw) or bcn.json.is_array(raw) then
 		error(errors.protocol("ACP packet must be an object"), 0)
 	end
 	if values.opt(raw.jsonrpc) ~= "2.0" then
@@ -133,7 +133,7 @@ local function write_line_locked(self, data)
 	if not self:is_running() then
 		error(errors.not_sent("The Antigravity ACP process is unavailable"), 0)
 	end
-	local ok = pcall(self.proc.write, self.proc, data .. "\n")
+	local ok = pcall(self.proc.write_line, self.proc, data)
 	if ok then
 		if self.source ~= nil then
 			self.source:packet(data, "sent")
