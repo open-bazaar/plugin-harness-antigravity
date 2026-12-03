@@ -1,0 +1,6 @@
+{
+  "plugin.description": "使用 Antigravity CLI (ACP) 作为智能体运行时。",
+  "options.model.description": "这个运行时开会话时用的模型。",
+  "options.effort.description": "模型作答前推理的程度，可选的档位取决于模型。",
+  "options.api_key.description": "Antigravity CLI 的 modelProvider 设为 gemini 时，这个运行时使用的 Gemini API Key；也可用 api_key_env 指定存放密钥的环境变量名。"
+}

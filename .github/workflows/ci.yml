@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      gateway-model-alias: gemini-3.8-flash
+      setup-cli-script: |
+        archive="$RUNNER_TEMP/cli_linux_x64.tar.gz"
+        curl --fail --silent --show-error --location -o "$archive" \
+          https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.13-5999302598852608/linux-x64/cli_linux_x64.tar.gz
+        printf '%s  %s\n' '014b37387703acab1f47cd532c8bb60167a6a3537b0f9891de03f1b1ffa9614307bc83c4b2f7551273b0877d722716b0cd9e26782f6b2a50705db4f05e18c68f' "$archive" | sha512sum --check
+        tar -xzf "$archive" -C "$RUNNER_TEMP" antigravity
+        mv "$RUNNER_TEMP/antigravity" "$RUNNER_TEMP/agy"
+        echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/agy" --version
+        sudo apt-get update
+        sudo apt-get install --yes bubblewrap socat
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      artifact-prefix: antigravity-e2e
