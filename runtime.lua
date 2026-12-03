@@ -685,9 +685,9 @@ function Connection:observe_tool(update)
 	end
 end
 
-function Connection:receive(packet)
+function Connection:receive(packet, method, id)
 	local turn = self.turn
-	if packet.method == "session/update" then
+	if method == "session/update" then
 		local params = packet.params
 		if type(params) ~= "table" or params.sessionId ~= self.session.provider_thread_id then
 			return
@@ -707,10 +707,10 @@ function Connection:receive(packet)
 		end
 	elseif turn ~= nil
 		and not turn.finished
-		and values.opt(packet.method) == nil
-		and values.is_int(packet.id)
-		and turn.pending[packet.id] then
-		turn:reply(packet.id, packet)
+		and method == nil
+		and id ~= nil
+		and turn.pending[id] then
+		turn:reply(id, packet)
 	end
 end
 
@@ -1067,8 +1067,8 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 			env = env,
 			timeout_ms = remaining(),
 			source = source,
-			receive = function(packet)
-				connection:receive(packet)
+			receive = function(packet, method, id)
+				connection:receive(packet, method, id)
 			end,
 			answer = function(packet)
 				return connection:answer(packet)

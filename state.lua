@@ -224,10 +224,10 @@ end
 local function read_last_transcript_step(session_id)
 	local path = PROFILE_ROOT .. "/brain/" .. session_id .. "/.system_generated/logs/transcript.jsonl"
 	local st_ok, st = pcall(fs.stat, path)
-	if not st_ok or type(st) ~= "table" or st.dir or (tonumber(st.size) or 0) <= 0 then
+	if not st_ok or type(st) ~= "table" or st.dir or st.size <= 0 then
 		return nil
 	end
-	local size = tonumber(st.size) or 0
+	local size = st.size
 	for i = 1, #TRANSCRIPT_TAIL_OPTS do
 		local opts = TRANSCRIPT_TAIL_OPTS[i]
 		local cap = opts.max_bytes

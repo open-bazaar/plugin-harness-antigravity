@@ -108,6 +108,8 @@ function events.new_turn_events(usage)
 	return setmetatable({
 		usage = usage,
 		tools = {}, -- toolCallId -> merged record
+		outliving_tools = {}, -- toolCallId -> true
+		outliving_count = 0,
 		subagent_calls = {}, -- toolCallId -> true
 		trailing_error = nil,
 		reply_open = false,
@@ -115,12 +117,7 @@ function events.new_turn_events(usage)
 end
 
 function TurnEvents:has_outliving_tools()
-	for _, record in pairs(self.tools) do
-		if record.status == "in_progress" and tool_outlives_prompt(record) then
-			return true
-		end
-	end
-	return false
+	return self.outliving_count > 0
 end
 
 function TurnEvents:tool(update)
@@ -136,6 +133,16 @@ function TurnEvents:tool(update)
 	end
 	for k, v in pairs(update) do
 		record[k] = v
+	end
+	local now_outliving = record.status == "in_progress" and tool_outlives_prompt(record)
+	if now_outliving ~= (self.outliving_tools[call_id] == true) then
+		if now_outliving then
+			self.outliving_tools[call_id] = true
+			self.outliving_count = self.outliving_count + 1
+		else
+			self.outliving_tools[call_id] = nil
+			self.outliving_count = self.outliving_count - 1
+		end
 	end
 	if is_subagent_launch(record) then
 		self.subagent_calls[call_id] = true

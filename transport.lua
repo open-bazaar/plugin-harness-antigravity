@@ -141,12 +141,7 @@ function AcpProcess:send(message)
 	if not self:is_running() then
 		error(errors.not_sent("The Antigravity ACP process is unavailable"), 0)
 	end
-	local payload = message
-	if message.jsonrpc ~= "2.0" then
-		payload = values.copy_shallow(message)
-		payload.jsonrpc = "2.0"
-	end
-	local data = bcn.json.encode(payload)
+	local data = bcn.json.encode(message)
 	return self.write_queue(write_line_locked, self, data)
 end
 
@@ -165,7 +160,7 @@ function AcpProcess:request(method, params, timeout_ms)
 		jsonrpc = "2.0",
 		id = id,
 		method = method,
-		params = params or EMPTY,
+		params = params,
 	})
 	if not send_ok then
 		if self.waiting[id] == waiter then
@@ -282,20 +277,24 @@ function AcpProcess:read_loop()
 						state.cancelled = true
 					end
 				end
-			elseif method == nil and values.is_int(id) and self.waiting[id] ~= nil then
+			elseif method == nil and values.is_int(id) then
 				local waiter = self.waiting[id]
-				self.waiting[id] = nil
-				if not waiter.done then
-					waiter.done = true
-					waiter.ok = true
-					waiter.packet = decoded
-					if waiter.waiting then
-						waiter.waiting = false
-						bcn.wakeup(waiter.co)
+				if waiter ~= nil then
+					self.waiting[id] = nil
+					if not waiter.done then
+						waiter.done = true
+						waiter.ok = true
+						waiter.packet = decoded
+						if waiter.waiting then
+							waiter.waiting = false
+							bcn.wakeup(waiter.co)
+						end
 					end
+				elseif self.on_receive ~= nil then
+					self.on_receive(decoded, method, id)
 				end
 			elseif self.on_receive ~= nil then
-				self.on_receive(decoded)
+				self.on_receive(decoded, method, id)
 			end
 		end
 	end)
