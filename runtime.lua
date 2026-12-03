@@ -1,4 +1,4 @@
--- Implement the public 0.4 Harness contract backed by the installed Antigravity ACP CLI.
+-- Implement the public Harness contract backed by the installed Antigravity ACP CLI.
 local bcn = require "bcn"
 local fs = require "bcn.fs"
 local errors = require "errors"
@@ -132,7 +132,7 @@ local function approval_details(params, tool, arguments, action)
 	end
 	if raw_input ~= nil then
 		local ok, encoded = pcall(bcn.json.encode, raw_input)
-		if ok and type(encoded) == "string" and encoded ~= "" then
+		if ok then
 			details.tool_input = values.truncate_chars(encoded, MAX_APPROVAL_DETAIL, "…")
 		end
 	end
@@ -208,7 +208,6 @@ local function new_turn(connection, turn, stream_id, timeout_ms)
 		cancel_requested = false,
 		prompt_settled = false,
 		settled_reason = nil,
-		settled_packet = nil,
 		settle_running = false,
 		settle_co = nil,
 		wake_flag = false,
@@ -224,9 +223,9 @@ function Turn:send_raw(event)
 end
 
 function Turn:attach(model)
-	self:send_raw(self:build_event(STARTED_PAYLOAD, "session/prompt", nil))
+	self:send_raw(self:build_event(STARTED_PAYLOAD, "session/prompt"))
 	if model ~= nil then
-		self:send_raw(self:build_event({ type = "model.updated", model = model }, "session/prompt", nil))
+		self:send_raw(self:build_event({ type = "model.updated", model = model }, "session/prompt"))
 	end
 	self.attached = true
 	if #self.buffered > 0 then
@@ -242,7 +241,7 @@ function Turn:attach(model)
 	end
 end
 
-function Turn:build_event(payload, event_name, raw)
+function Turn:build_event(payload, event_name)
 	return {
 		session_id = self.connection.session.id,
 		provider_session_id = self.connection.session.provider_thread_id,
@@ -251,12 +250,11 @@ function Turn:build_event(payload, event_name, raw)
 		provider_event = event_name,
 		occurred_at_ms = bcn.now(),
 		payload = payload,
-		raw = raw,
 	}
 end
 
-function Turn:emit(payload, event_name, raw)
-	local ev = self:build_event(payload, event_name, raw)
+function Turn:emit(payload, event_name)
+	local ev = self:build_event(payload, event_name)
 	if self.attached then
 		self:send_raw(ev)
 	else
@@ -273,14 +271,14 @@ function Turn:wake_settle()
 	end
 end
 
-function Turn:finish(payload, packet)
+function Turn:finish(payload)
 	if self.finished then
 		return
 	end
 	self.finished = true
 	self.completed = (payload.type == "completed")
 	self:wake_settle()
-	self:emit(payload, payload.event_name, packet ~= nil and bcn.json.strip_nulls(packet) or nil)
+	self:emit(payload, payload.event_name)
 	if self.attached and not self.eof_sent then
 		self.eof_sent = true
 		self:send_raw(nil)
@@ -304,7 +302,7 @@ function Turn:close()
 			end
 		end
 		if self.prompt_settled and self.pending_count == 0 then
-			self:finish(CANCELLED_REQUEST_PAYLOAD, self.settled_packet)
+			self:finish(CANCELLED_REQUEST_PAYLOAD)
 			return
 		end
 		if self.attached and not self.eof_sent then
@@ -321,7 +319,6 @@ function Turn:on_prompt_submitted(identifier)
 	end
 	self.prompt_settled = false
 	self.settled_reason = nil
-	self.settled_packet = nil
 	self.post_settle_reply_open = false
 	self.post_work_grace_deadline_ms = nil
 	self.quiet_deadline_ms = nil
@@ -329,15 +326,14 @@ function Turn:on_prompt_submitted(identifier)
 	self:wake_settle()
 end
 
-function Turn:handle_update(update, event_name, packet)
+function Turn:handle_update(update, event_name)
 	local is_tool_event = (event_name == "tool_call" or event_name == "tool_call_update")
 	local had_outliving = self.prompt_settled and is_tool_event and self.events:has_outliving_tools() or false
 	local ev1, ev2 = self.events:update(update)
 	if ev1 ~= nil then
-		local raw = bcn.json.strip_nulls(packet)
-		self:emit(ev1, event_name, raw)
+		self:emit(ev1, event_name)
 		if ev2 ~= nil then
-			self:emit(ev2, event_name, raw)
+			self:emit(ev2, event_name)
 		end
 	end
 	if is_tool_event then
@@ -424,7 +420,6 @@ function Turn:settle_loop()
 	local ok, err = pcall(function()
 		while self:still_settling() do
 			self.wake_flag = false
-			local packet = self.settled_packet
 			local reason = self.settled_reason
 
 			local has_open_tools = self.events:has_outliving_tools()
@@ -460,7 +455,7 @@ function Turn:settle_loop()
 						needs_reconciliation = false,
 						code = "refusal",
 					},
-				}, packet)
+				})
 				return
 			elseif self.events.trailing_error ~= nil then
 				local now = bcn.monotonic_ms()
@@ -475,7 +470,7 @@ function Turn:settle_loop()
 							message = self.events.trailing_error,
 							needs_reconciliation = false,
 						},
-					}, packet)
+					})
 					return
 				end
 			else
@@ -493,7 +488,7 @@ function Turn:settle_loop()
 					if remaining > 0 then
 						self:wait_or_wake(math.min(DEFERRED_POLL_MS, remaining))
 					else
-						self:finish(COMPLETED_PAYLOAD, packet)
+						self:finish(COMPLETED_PAYLOAD)
 						return
 					end
 				elseif self.post_work_grace_deadline_ms ~= nil then
@@ -513,7 +508,7 @@ function Turn:settle_loop()
 						self.quiet_deadline_ms = nil
 					end
 				elseif not self.wake_flag then
-					self:finish(COMPLETED_PAYLOAD, packet)
+					self:finish(COMPLETED_PAYLOAD)
 					return
 				end
 			end
@@ -522,7 +517,7 @@ function Turn:settle_loop()
 	if not ok then
 		bcn.log.error("Antigravity deferred turn settlement failed: %s", tostring(err))
 		if self:still_settling() then
-			self:finish(COMPLETED_PAYLOAD, self.settled_packet)
+			self:finish(COMPLETED_PAYLOAD)
 		end
 	end
 	self.settle_running = false
@@ -548,7 +543,7 @@ function Turn:reply(identifier, packet)
 	if type(packet.result) == "table" then
 		local usage = packet.result.usage
 		if type(usage) == "table" then
-			self:emit(self.connection.usage:account(usage), "session/prompt", bcn.json.strip_nulls(packet))
+			self:emit(self.connection.usage:account(usage), "session/prompt")
 		end
 	end
 	if self.pending_count > 0 then
@@ -586,7 +581,7 @@ function Turn:reply(identifier, packet)
 				needs_reconciliation = false,
 				code = final.error.code,
 			},
-		}, final)
+		})
 		return
 	end
 
@@ -594,15 +589,14 @@ function Turn:reply(identifier, packet)
 	local reason = values.opt(val.stopReason)
 	if reason == "end_turn" then
 		if self.cancel_requested then
-			self:finish(CANCELLED_PROMPT_PAYLOAD, final)
+			self:finish(CANCELLED_PROMPT_PAYLOAD)
 			return
 		end
 		self.prompt_settled = true
 		self.settled_reason = "end_turn"
-		self.settled_packet = final
 		self:start_settle()
 	elseif reason == "cancelled" then
-		self:finish(CANCELLED_PROMPT_PAYLOAD, final)
+		self:finish(CANCELLED_PROMPT_PAYLOAD)
 	elseif reason == "refusal" then
 		self:finish({
 			type = "failed",
@@ -613,7 +607,7 @@ function Turn:reply(identifier, packet)
 				needs_reconciliation = false,
 				code = "refusal",
 			},
-		}, final)
+		})
 	elseif reason == "max_tokens" or reason == "max_turn_requests" then
 		self:finish({
 			type = "failed",
@@ -624,7 +618,7 @@ function Turn:reply(identifier, packet)
 				needs_reconciliation = false,
 				code = reason,
 			},
-		}, final)
+		})
 	else
 		self:finish({
 			type = "failed",
@@ -634,7 +628,7 @@ function Turn:reply(identifier, packet)
 				message = "Unrecognized Antigravity stop reason: " .. tostring(reason),
 				needs_reconciliation = false,
 			},
-		}, final)
+		})
 	end
 end
 
@@ -703,7 +697,7 @@ function Connection:receive(packet, method, id)
 			self.model = events.current_option(update, "model") or self.model
 		end
 		if turn ~= nil and not turn.finished then
-			turn:handle_update(update, event_name, packet)
+			turn:handle_update(update, event_name)
 		end
 	elseif turn ~= nil
 		and not turn.finished
@@ -802,7 +796,7 @@ function Connection:disconnected(err)
 				message = errors.message(err),
 				needs_reconciliation = true,
 			},
-		}, nil)
+		})
 	end
 end
 
@@ -1103,14 +1097,10 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 			if type(sys_prompt) ~= "table" or sys_prompt.append ~= true then
 				error(errors.protocol("Antigravity cannot append BCN session instructions"), 0)
 			end
-			local parts = table.create(#request.instructions)
-			for i = 1, #request.instructions do
-				parts[i] = tostring(request.instructions[i])
-			end
 			params._meta = {
 				antigravity = {
 					systemPrompt = {
-						append = table.concat(parts, "\n\n"),
+						append = table.concat(request.instructions, "\n\n"),
 					},
 				},
 			}
@@ -1262,7 +1252,7 @@ function AntigravityHarness:start_turn(session, turn, stream_id, timeout_ms)
 						message = errors.message(block),
 						needs_reconciliation = false,
 					},
-				}, nil)
+				})
 				return { ok = true }
 			end
 			prompt[#prompt + 1] = block

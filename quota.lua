@@ -173,17 +173,21 @@ function quota.parse_report(raw, observed_at_ms)
 end
 
 function quota.read_account_quota(workspace, timeout_ms)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_QUOTA_TIMEOUT_MS)
+	if budget <= 0 then
+		return nil
+	end
 	local ok, res = pcall(process.run, {
 		command = "agy",
 		args = QUOTA_ARGS,
 		dir = workspace,
 		env = values.EMPTY,
-		timeout_ms = values.clamp_timeout_ms(timeout_ms, DEFAULT_QUOTA_TIMEOUT_MS),
+		timeout_ms = budget,
 	})
 	if not ok or res.code ~= 0 then
 		return nil
 	end
-	return quota.parse_report(res.stdout or "", bcn.now())
+	return quota.parse_report(res.stdout, bcn.now())
 end
 
 return quota

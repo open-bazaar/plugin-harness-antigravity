@@ -1,4 +1,4 @@
--- Project native Antigravity ACP session updates into 0.4 Harness events.
+-- Project native Antigravity ACP session updates into Harness events.
 local bcn = require "bcn"
 local values = require "values"
 
