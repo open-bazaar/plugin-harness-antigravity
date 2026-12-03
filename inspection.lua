@@ -28,16 +28,21 @@ local SKILL_ROOTS = {
 }
 
 local MAX_SKILL_HEADER_BYTES <const> = 16 * 1024
+local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
+local MCP_CACHE_DIR <const> = "~/.gemini/antigravity-cli/mcp"
+local UTF8_BOM <const> = "\239\187\191"
 local SKILL_READ_OPTS = { max_bytes = MAX_SKILL_HEADER_BYTES }
+local VERSION_ARGS = { "--version" }
+local MODELS_ARGS = { "models" }
+local MCP_LIST_ARGS = { "mcp", "list" }
 
 local function run_cli(workspace, args, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
 	local ok, res = pcall(process.run, {
 		command = "agy",
 		args = args,
 		dir = workspace,
 		env = values.EMPTY,
-		timeout_ms = budget,
+		timeout_ms = timeout_ms,
 	})
 	if not ok then
 		if errors.io_code(res) == "timeout" then
@@ -53,7 +58,7 @@ local function run_cli(workspace, args, timeout_ms)
 end
 
 local function split_columns(line)
-	local cols = {}
+	local cols = table.create(4)
 	local pos = 1
 	local n = #line
 	while #cols < 3 and pos <= n do
@@ -92,29 +97,28 @@ local function read_mcp_servers(listing)
 		end
 	end
 
-	local cache = "~/.gemini/antigravity-cli/mcp"
-	local ok_dirs, server_dirs = pcall(fs.list, cache)
-	if ok_dirs and values.is_table(server_dirs) then
+	local ok_dirs, server_dirs = pcall(fs.list, MCP_CACHE_DIR)
+	if ok_dirs and type(server_dirs) == "table" then
 		for i = 1, #server_dirs do
 			local srv = server_dirs[i]
 			local list = tools[srv]
 			if list ~= nil then
-				local srv_dir = cache .. "/" .. srv
+				local srv_dir = MCP_CACHE_DIR .. "/" .. srv
 				local ok_files, files = pcall(fs.list, srv_dir)
-				if ok_files and values.is_table(files) then
+				if ok_files and type(files) == "table" then
 					for j = 1, #files do
 						local fname = files[j]
-						if values.is_string(fname) and values.ends_with(fname, ".json") then
+						if type(fname) == "string" and values.ends_with(fname, ".json") then
 							local ok_read, raw = pcall(fs.read, srv_dir .. "/" .. fname)
-							if ok_read and values.is_string(raw) then
+							if ok_read and type(raw) == "string" then
 								local ok_dec, schema = pcall(bcn.json.decode, raw)
-								if ok_dec and values.is_table(schema) and values.is_string(values.opt(schema.name)) then
-									local desc = values.opt(schema.description)
-									local params = values.opt(schema.parameters)
+								if ok_dec and type(schema) == "table" and type(schema.name) == "string" then
+									local desc = schema.description
+									local params = schema.parameters
 									list[#list + 1] = {
 										name = schema.name,
-										description = values.is_string(desc) and desc or nil,
-										input_schema = (values.is_table(params) and not bcn.json.is_array(params))
+										description = type(desc) == "string" and desc or nil,
+										input_schema = (type(params) == "table" and not bcn.json.is_array(params))
 											and bcn.json.strip_nulls(params) or nil,
 									}
 								end
@@ -126,7 +130,7 @@ local function read_mcp_servers(listing)
 		end
 	end
 
-	local servers = {}
+	local servers = table.create(#order)
 	for i = 1, #order do
 		local name = order[i]
 		local status = configured[name]
@@ -142,21 +146,21 @@ end
 -- parse_skill_frontmatter extracts the YAML frontmatter block from a SKILL.md
 -- document and decodes it with the host YAML parser.
 function inspection.parse_skill_frontmatter(content)
-	if not values.is_string(content) then
+	if type(content) ~= "string" then
 		return nil, nil
 	end
-	if content:sub(1, 3) == "\239\187\191" then
+	if content:sub(1, 3) == UTF8_BOM then
 		content = content:sub(4)
 	end
 	local first_nl = content:find("\n", 1, true)
 	if first_nl == nil then
 		return nil, nil
 	end
-	local opening = content:sub(1, first_nl - 1)
-	if opening:byte(#opening) == 13 then
-		opening = opening:sub(1, #opening - 1)
+	local open_end = first_nl - 1
+	if open_end >= 1 and content:byte(open_end) == 13 then
+		open_end = open_end - 1
 	end
-	if not opening:match("^%-%-%-[ \t]*$") then
+	if open_end < 3 or content:byte(1) ~= 45 or not content:sub(1, open_end):match("^%-%-%-[ \t]*$") then
 		return nil, nil
 	end
 	local body_start = first_nl + 1
@@ -166,13 +170,16 @@ function inspection.parse_skill_frontmatter(content)
 	while pos <= n do
 		local nl = content:find("\n", pos, true)
 		local line_end = nl ~= nil and (nl - 1) or n
-		local line = content:sub(pos, line_end)
-		if line:byte(#line) == 13 then
-			line = line:sub(1, #line - 1)
+		if line_end >= pos and content:byte(line_end) == 13 then
+			line_end = line_end - 1
 		end
-		if line:match("^%-%-%-[ \t]*$") or line:match("^%.%.%.[ \t]*$") then
-			close_pos = pos - 1
-			break
+		local b = content:byte(pos)
+		if (b == 45 or b == 46) and line_end >= pos + 2 then
+			local line = content:sub(pos, line_end)
+			if line:match("^%-%-%-[ \t]*$") or line:match("^%.%.%.[ \t]*$") then
+				close_pos = pos - 1
+				break
+			end
 		end
 		if nl == nil then
 			break
@@ -183,14 +190,14 @@ function inspection.parse_skill_frontmatter(content)
 		return nil, nil
 	end
 	local ok, meta = pcall(bcn.yaml.decode, content:sub(body_start, close_pos))
-	if not ok or not values.is_table(meta) then
+	if not ok or type(meta) ~= "table" then
 		return nil, nil
 	end
-	local name = values.is_string(meta.name) and bcn.text.trim(meta.name) or nil
+	local name = type(meta.name) == "string" and bcn.text.trim(meta.name) or nil
 	if name == nil or name == "" then
 		return nil, nil
 	end
-	local desc = values.is_string(meta.description) and bcn.text.trim(meta.description) or ""
+	local desc = type(meta.description) == "string" and bcn.text.trim(meta.description) or ""
 	return name, desc
 end
 
@@ -205,13 +212,13 @@ local function discover_skills(workspace)
 			dir = bcn.path.join(ws_base, spec.dir)
 		end
 		local ok, entries = pcall(fs.list, dir)
-		if ok and values.is_table(entries) then
+		if ok and type(entries) == "table" then
 			for j = 1, #entries do
 				local entry = entries[j]
-				if values.is_string(entry) and entry ~= "" and entry:byte(1) ~= 46 then
+				if type(entry) == "string" and entry ~= "" and entry:byte(1) ~= 46 then
 					local skill_path = dir .. "/" .. entry .. "/SKILL.md"
 					local rok, raw = pcall(fs.read, skill_path, SKILL_READ_OPTS)
-					if rok and values.is_string(raw) then
+					if rok and type(raw) == "string" then
 						local name, desc = inspection.parse_skill_frontmatter(raw)
 						if name ~= nil and not seen[name] then
 							seen[name] = true
@@ -257,7 +264,7 @@ local function parse_models(listing)
 			models[id] = name
 		end
 	end
-	local out = {}
+	local out = table.create(#order)
 	for i = 1, #order do
 		local id = order[i]
 		out[#out + 1] = {
@@ -270,7 +277,7 @@ local function parse_models(listing)
 end
 
 function inspection.inspect(workspace, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_INSPECT_TIMEOUT_MS)
 	local deadline = bcn.monotonic_ms() + budget
 	local function remaining()
 		local rem = deadline - bcn.monotonic_ms()
@@ -282,9 +289,9 @@ function inspection.inspect(workspace, timeout_ms)
 
 	local version = nil
 	local ok, result = pcall(function()
-		version = run_cli(workspace, { "--version" }, remaining())
-		local listing = run_cli(workspace, { "models" }, remaining())
-		local configured = run_cli(workspace, { "mcp", "list" }, remaining())
+		version = run_cli(workspace, VERSION_ARGS, remaining())
+		local listing = run_cli(workspace, MODELS_ARGS, remaining())
+		local configured = run_cli(workspace, MCP_LIST_ARGS, remaining())
 		return {
 			available = true,
 			version = version,

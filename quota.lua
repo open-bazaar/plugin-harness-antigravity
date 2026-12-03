@@ -6,16 +6,20 @@ local values = require "values"
 local quota = {}
 
 local UNTOUCHED_RESET_TOLERANCE_MS <const> = 60000
+local MS_PER_MINUTE <const> = 60000
+local MINUTES_PER_DAY <const> = 24 * 60
+local MINUTES_PER_WEEK <const> = 7 * MINUTES_PER_DAY
+local DEFAULT_QUOTA_TIMEOUT_MS <const> = 60000
 local QUOTA_ARGS = { "-p", "/usage", "--output-format", "json" }
 local WINDOW_UNITS = {
 	m = 1,
 	h = 60,
-	d = 24 * 60,
-	w = 7 * 24 * 60,
+	d = MINUTES_PER_DAY,
+	w = MINUTES_PER_WEEK,
 }
 
 local function clean_label(v)
-	if not values.is_string(v) then
+	if type(v) ~= "string" then
 		return nil
 	end
 	local s = bcn.text.trim(v)
@@ -29,10 +33,10 @@ local function parse_window_minutes(v)
 	end
 	local token = s:lower()
 	if token == "weekly" then
-		return 7 * 24 * 60
+		return MINUTES_PER_WEEK
 	end
 	if token == "daily" then
-		return 24 * 60
+		return MINUTES_PER_DAY
 	end
 	local amount_s, unit = token:match("^(%d+)([mhdw])$")
 	if amount_s ~= nil then
@@ -45,11 +49,11 @@ local function parse_window_minutes(v)
 end
 
 local function bucket_duration_minutes(bucket)
-	local dur = parse_window_minutes(values.opt(bucket.window))
+	local dur = parse_window_minutes(bucket.window)
 	if dur ~= nil then
 		return dur
 	end
-	local bid = values.nonempty_string(values.opt(bucket.id))
+	local bid = values.nonempty_string(bucket.id)
 	if bid == nil then
 		return nil
 	end
@@ -58,7 +62,7 @@ local function bucket_duration_minutes(bucket)
 end
 
 local function bucket_resets_at_ms(bucket, duration_minutes, observed_at_ms)
-	local raw_ts = values.nonempty_string(values.opt(bucket.reset_time))
+	local raw_ts = values.nonempty_string(bucket.reset_time)
 	if raw_ts == nil then
 		return nil
 	end
@@ -66,13 +70,13 @@ local function bucket_resets_at_ms(bucket, duration_minutes, observed_at_ms)
 	if not ok or not values.is_int(resets_at_ms) then
 		return nil
 	end
-	local frac = values.opt(bucket.remaining_fraction)
-	local desc = clean_label(values.opt(bucket.description))
+	local frac = bucket.remaining_fraction
+	local desc = clean_label(bucket.description)
 	if values.is_number(frac)
 		and frac >= 1.0
 		and desc == nil
 		and duration_minutes ~= nil
-		and math.abs(resets_at_ms - observed_at_ms - duration_minutes * 60000) <= UNTOUCHED_RESET_TOLERANCE_MS then
+		and math.abs(resets_at_ms - observed_at_ms - duration_minutes * MS_PER_MINUTE) <= UNTOUCHED_RESET_TOLERANCE_MS then
 		return nil
 	end
 	return resets_at_ms
@@ -91,32 +95,32 @@ local function by_duration(a, b)
 end
 
 function quota.parse_report(raw, observed_at_ms)
-	if not values.is_string(raw) or bcn.text.is_blank(raw) then
+	if type(raw) ~= "string" or bcn.text.is_blank(raw) then
 		return nil
 	end
 	local ok, report = pcall(bcn.json.decode, raw)
-	if not ok or not values.is_table(report) then
+	if not ok or type(report) ~= "table" then
 		return nil
 	end
-	if values.opt(report.status) ~= "SUCCESS" then
+	if report.status ~= "SUCCESS" then
 		return nil
 	end
-	local cmd = values.opt(report.command)
-	if not values.is_table(cmd) then
+	local cmd = report.command
+	if type(cmd) ~= "table" then
 		return nil
 	end
-	local cmd_name = values.opt(cmd.name)
+	local cmd_name = cmd.name
 	if cmd_name ~= "usage" and cmd_name ~= "quota" then
 		return nil
 	end
-	local data = values.opt(cmd.data)
-	if not values.is_table(data) then
+	local data = cmd.data
+	if type(data) ~= "table" then
 		return nil
 	end
-	local groups = values.opt(data.groups)
-	if not values.is_table(groups) or #groups == 0 then
-		local top_buckets = values.opt(data.buckets)
-		if values.is_table(top_buckets) and #top_buckets > 0 then
+	local groups = data.groups
+	if type(groups) ~= "table" or #groups == 0 then
+		local top_buckets = data.buckets
+		if type(top_buckets) == "table" and #top_buckets > 0 then
 			groups = { { buckets = top_buckets } }
 		else
 			return nil
@@ -126,21 +130,21 @@ function quota.parse_report(raw, observed_at_ms)
 	local windows = {}
 	for gi = 1, #groups do
 		local group = groups[gi]
-		if values.is_table(group) then
-			local group_name = clean_label(values.opt(group.name))
-			local group_windows = {}
-			local buckets = values.opt(group.buckets)
-			if values.is_table(buckets) then
+		if type(group) == "table" then
+			local group_name = clean_label(group.name)
+			local buckets = group.buckets
+			if type(buckets) == "table" and #buckets > 0 then
+				local group_windows = table.create(#buckets)
 				for bi = 1, #buckets do
 					local bucket = buckets[bi]
-					if values.is_table(bucket) and values.opt(bucket.disabled) ~= true then
-						local frac = values.opt(bucket.remaining_fraction)
+					if type(bucket) == "table" and bucket.disabled ~= true then
+						local frac = bucket.remaining_fraction
 						if values.is_number(frac) then
 							local dur = bucket_duration_minutes(bucket)
 							local clamped = math.max(0.0, math.min(1.0, frac)) * 100.0
 							local label = group_name
-								or clean_label(values.opt(bucket.name))
-								or clean_label(values.opt(bucket.id))
+								or clean_label(bucket.name)
+								or clean_label(bucket.id)
 							group_windows[#group_windows + 1] = {
 								name = label,
 								duration_minutes = dur,
@@ -150,10 +154,12 @@ function quota.parse_report(raw, observed_at_ms)
 						end
 					end
 				end
-			end
-			table.sort(group_windows, by_duration)
-			for i = 1, #group_windows do
-				windows[#windows + 1] = group_windows[i]
+				if #group_windows > 1 then
+					table.sort(group_windows, by_duration)
+				end
+				for i = 1, #group_windows do
+					windows[#windows + 1] = group_windows[i]
+				end
 			end
 		end
 	end
@@ -172,7 +178,7 @@ function quota.read_account_quota(workspace, timeout_ms)
 		args = QUOTA_ARGS,
 		dir = workspace,
 		env = values.EMPTY,
-		timeout_ms = values.clamp_timeout_ms(timeout_ms, 60000),
+		timeout_ms = values.clamp_timeout_ms(timeout_ms, DEFAULT_QUOTA_TIMEOUT_MS),
 	})
 	if not ok or res.code ~= 0 then
 		return nil

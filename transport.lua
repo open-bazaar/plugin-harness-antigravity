@@ -7,52 +7,46 @@ local values = require "values"
 local transport = {}
 
 local EMPTY = values.EMPTY
+local DEFAULT_TIMEOUT_MS <const> = 60000
+local FORCE_KILL_WAIT_MS <const> = 500
+local RPC_INVALID_PARAMS <const> = -32602
+local RPC_INTERNAL_ERROR <const> = -32603
 
 local function validate_packet(raw)
-	if not values.is_table(raw) or bcn.json.is_array(raw) then
+	if type(raw) ~= "table" or bcn.json.is_array(raw) then
 		error(errors.protocol("ACP packet must be an object"), 0)
 	end
-	if values.opt(raw.jsonrpc) ~= "2.0" then
+	if raw.jsonrpc ~= "2.0" then
 		error(errors.protocol("ACP packet requires jsonrpc=2.0"), 0)
 	end
 	local method = values.opt(raw.method)
-	if method ~= nil and not values.is_string(method) then
+	if method ~= nil and type(method) ~= "string" then
 		error(errors.protocol("ACP packet method must be a string"), 0)
 	end
 	local id = values.opt(raw.id)
-	if id ~= nil and not values.is_int(id) and not values.is_string(id) then
+	if id ~= nil and not values.is_int(id) and type(id) ~= "string" then
 		error(errors.protocol("ACP packet id must be an integer or string"), 0)
 	end
 	local params = values.opt(raw.params)
-	if params == nil then
-		params = EMPTY
-	elseif not values.is_table(params) then
+	if params ~= nil and type(params) ~= "table" then
 		error(errors.protocol("ACP packet params must be an object"), 0)
 	end
 	local err_obj = values.opt(raw.error)
 	if err_obj ~= nil then
-		if not values.is_table(err_obj)
-			or not values.is_string(values.opt(err_obj.message))
-			or not values.is_int(values.opt(err_obj.code)) then
+		if type(err_obj) ~= "table"
+			or type(err_obj.message) ~= "string"
+			or not values.is_int(err_obj.code) then
 			error(errors.protocol("ACP packet error must have integer code and string message"), 0)
 		end
 	end
-	return {
-		jsonrpc = "2.0",
-		method = method,
-		id = id,
-		params = params,
-		result = values.opt(raw.result),
-		error = err_obj,
-		raw = raw,
-	}
+	return method, id
 end
 
 function transport.packet_value(packet)
-	if packet.error ~= nil then
+	if type(packet.error) == "table" then
 		error(errors.rpc(packet.error.message, packet.error.code), 0)
 	end
-	return values.is_table(packet.result) and packet.result or EMPTY
+	return type(packet.result) == "table" and packet.result or EMPTY
 end
 
 local AcpProcess = {}
@@ -75,7 +69,7 @@ function transport.start(opts)
 		on_receive = opts.receive,
 		on_answer = opts.answer,
 		on_disconnected = opts.disconnected,
-		timeout_ms = values.clamp_timeout_ms(opts.timeout_ms, 60000),
+		timeout_ms = values.clamp_timeout_ms(opts.timeout_ms, DEFAULT_TIMEOUT_MS),
 		failure = nil,
 		sequence = 0,
 		waiting = {}, -- int id -> waiter
@@ -213,12 +207,12 @@ function AcpProcess:respond(packet, state)
 	if ok then
 		reply = { jsonrpc = "2.0", id = packet.id, result = result }
 	elseif errors.is(result, "RpcError") then
-		reply = { jsonrpc = "2.0", id = packet.id, error = { code = result.code or -32603, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = result.code or RPC_INTERNAL_ERROR, message = errors.message(result) } }
 	elseif errors.is(result, "ProtocolError") then
-		reply = { jsonrpc = "2.0", id = packet.id, error = { code = -32602, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = RPC_INVALID_PARAMS, message = errors.message(result) } }
 	else
 		bcn.log.error("Antigravity ACP client request %s failed: %s", tostring(packet.id), errors.message(result))
-		reply = { jsonrpc = "2.0", id = packet.id, error = { code = -32603, message = errors.message(result) } }
+		reply = { jsonrpc = "2.0", id = packet.id, error = { code = RPC_INTERNAL_ERROR, message = errors.message(result) } }
 	end
 	if self:is_running() then
 		pcall(self.send, self, reply)
@@ -269,17 +263,18 @@ function AcpProcess:read_loop()
 			if not dec_ok then
 				error(errors.protocol("Invalid Antigravity ACP JSON: " .. tostring(decoded)), 0)
 			end
-			local packet = validate_packet(decoded)
-			if packet.method ~= nil and packet.id ~= nil then
+			local method, id = validate_packet(decoded)
+			if method ~= nil and id ~= nil then
 				if not self.closed then
 					local state = { cancelled = false }
-					self.incoming[packet.id] = state
+					self.incoming[id] = state
 					bcn.fork(function()
-						self:respond(packet, state)
+						self:respond(decoded, state)
 					end)
 				end
-			elseif packet.method == "$/cancel_request" then
-				local req_id = values.opt(packet.params.requestId)
+			elseif method == "$/cancel_request" then
+				local params = decoded.params
+				local req_id = type(params) == "table" and values.opt(params.requestId) or nil
 				if req_id ~= nil then
 					local state = self.incoming[req_id]
 					self.incoming[req_id] = nil
@@ -287,20 +282,20 @@ function AcpProcess:read_loop()
 						state.cancelled = true
 					end
 				end
-			elseif packet.method == nil and values.is_int(packet.id) and self.waiting[packet.id] ~= nil then
-				local waiter = self.waiting[packet.id]
-				self.waiting[packet.id] = nil
+			elseif method == nil and values.is_int(id) and self.waiting[id] ~= nil then
+				local waiter = self.waiting[id]
+				self.waiting[id] = nil
 				if not waiter.done then
 					waiter.done = true
 					waiter.ok = true
-					waiter.packet = packet
+					waiter.packet = decoded
 					if waiter.waiting then
 						waiter.waiting = false
 						bcn.wakeup(waiter.co)
 					end
 				end
 			elseif self.on_receive ~= nil then
-				self.on_receive(packet)
+				self.on_receive(decoded)
 			end
 		end
 	end)
@@ -363,17 +358,14 @@ function AcpProcess:watch_loop()
 end
 
 function AcpProcess:wait_exit(timeout_ms)
-	if self.exited then
-		return true
-	end
-	local budget = values.clamp_timeout_ms(timeout_ms, 0)
-	if budget <= 0 then
+	if self.exited or timeout_ms <= 0 then
 		return self.exited
 	end
-	local state = { co = coroutine.running(), waiting = true }
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
 	self.exit_waiters[#self.exit_waiters + 1] = state
 	if not self.exited then
-		bcn.sleep(budget, state.co)
+		bcn.sleep(timeout_ms, co)
 	end
 	state.waiting = false
 	return self.exited
@@ -394,20 +386,41 @@ function AcpProcess:force_kill()
 	end
 end
 
-function AcpProcess:close(timeout_ms)
+function AcpProcess:wait_close(wait_ms)
+	if self.close_done then
+		return true
+	end
+	if wait_ms ~= nil and wait_ms <= 0 then
+		return false
+	end
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
+	self.close_waiters[#self.close_waiters + 1] = state
+	if not self.close_done then
+		if wait_ms ~= nil then
+			bcn.sleep(wait_ms, co)
+		else
+			bcn.wait(co)
+		end
+	end
+	state.waiting = false
+	return self.close_done
+end
+
+function AcpProcess:close(timeout_ms, wait)
 	self.closed = true
 	for _, state in pairs(self.incoming) do
 		state.cancelled = true
 	end
 	self.incoming = {}
+	local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
 	if not self.close_started then
 		self.close_started = true
-		local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
 		bcn.fork(function()
 			pcall(function()
 				self:close_stdin()
 				local started = bcn.monotonic_ms()
-				local graceful = math.floor(budget * 0.5)
+				local graceful = budget // 2
 				if not self:wait_exit(graceful) then
 					if not self.exited then
 						pcall(self.proc.kill, self.proc)
@@ -419,7 +432,7 @@ function AcpProcess:close(timeout_ms)
 				end
 				if not self.exited then
 					pcall(self.proc.kill, self.proc)
-					self:wait_exit(500)
+					self:wait_exit(FORCE_KILL_WAIT_MS)
 				end
 			end)
 			self:fail(errors.disconnected("The Antigravity ACP process was closed"))
@@ -438,39 +451,10 @@ function AcpProcess:close(timeout_ms)
 			end
 		end)
 	end
-	return {
-		done = function()
-			return self.close_done
-		end,
-		force = function()
-			self:force_kill()
-		end,
-		wait = function(wait_ms)
-			if self.close_done then
-				return true
-			end
-			local wait_budget = wait_ms ~= nil and values.clamp_timeout_ms(wait_ms, 0) or nil
-			if wait_budget ~= nil and wait_budget <= 0 then
-				return self.close_done
-			end
-			local state = { co = coroutine.running(), waiting = true }
-			self.close_waiters[#self.close_waiters + 1] = state
-			if not self.close_done then
-				if wait_budget ~= nil then
-					bcn.sleep(wait_budget, state.co)
-				else
-					bcn.wait(state.co)
-				end
-			end
-			state.waiting = false
-			return self.close_done
-		end,
-	}
-end
-
-function AcpProcess:aclose(timeout_ms)
-	local task = self:close(timeout_ms)
-	task.wait(timeout_ms)
+	if wait ~= false then
+		return self:wait_close(budget)
+	end
+	return self.close_done
 end
 
 return transport

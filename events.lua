@@ -37,10 +37,10 @@ end
 
 function Usage:account(usage)
 	local counts = {}
-	if values.is_table(usage) then
+	if type(usage) == "table" then
 		for i = 1, #USAGE_FIELDS do
 			local f = USAGE_FIELDS[i]
-			local val = values.opt(usage[f.src])
+			local val = usage[f.src]
 			if values.is_int(val) then
 				counts[f.dst] = val
 				self.tokens[f.dst] = (self.tokens[f.dst] or 0) + val
@@ -60,47 +60,39 @@ function Usage:event(last)
 end
 
 function events.current_option(packet, identifier)
-	if not values.is_table(packet) then
+	if type(packet) ~= "table" then
 		return nil
 	end
-	local opts = values.opt(packet.configOptions)
-	if not values.is_table(opts) then
+	local opts = packet.configOptions
+	if type(opts) ~= "table" then
 		return nil
 	end
 	for i = 1, #opts do
 		local entry = opts[i]
-		if values.is_table(entry) and values.opt(entry.id) == identifier then
-			return values.nonempty_string(values.opt(entry.currentValue))
+		if type(entry) == "table" and entry.id == identifier then
+			return values.nonempty_string(entry.currentValue)
 		end
 	end
 	return nil
 end
 
 local function tool_outlives_prompt(record)
-	local raw_input = values.opt(record.rawInput)
-	if values.is_table(raw_input) and values.opt(raw_input.IsDaemon) == true then
+	local raw_input = record.rawInput
+	if type(raw_input) == "table" and raw_input.IsDaemon == true then
 		return false
 	end
-	if values.opt(record.name) == "schedule" or SCHEDULE_TITLES[values.opt(record.title)] then
+	if record.name == "schedule" or SCHEDULE_TITLES[record.title] then
 		return true
 	end
-	return values.opt(record.kind) == "execute"
+	return record.kind == "execute"
 end
 
 local function is_subagent_launch(record)
-	return values.opt(record.name) == "invoke_subagent" or SUBAGENT_TITLES[values.opt(record.title)] == true
+	return record.name == "invoke_subagent" or SUBAGENT_TITLES[record.title] == true
 end
 
-local function executor_error(data)
-	if values.opt(data.sessionUpdate) ~= "agent_message_chunk" then
-		return nil
-	end
-	local content = values.opt(data.content)
-	if not values.is_table(content) or values.opt(content.type) ~= "text" then
-		return nil
-	end
-	local text = values.opt(content.text)
-	if values.is_string(text) and values.starts_with(text, EXECUTOR_ERROR_PREFIX) and values.ends_with(text, "\n") then
+local function executor_error_text(text)
+	if values.starts_with(text, EXECUTOR_ERROR_PREFIX) and text:byte(#text) == 10 then
 		local message = bcn.text.trim(text:sub(#EXECUTOR_ERROR_PREFIX + 1, #text - 1))
 		if message ~= "" then
 			return message
@@ -124,7 +116,7 @@ end
 
 function TurnEvents:has_outliving_tools()
 	for _, record in pairs(self.tools) do
-		if values.opt(record.status) == "in_progress" and tool_outlives_prompt(record) then
+		if record.status == "in_progress" and tool_outlives_prompt(record) then
 			return true
 		end
 	end
@@ -132,8 +124,8 @@ function TurnEvents:has_outliving_tools()
 end
 
 function TurnEvents:tool(update)
-	local call_id = values.opt(update.toolCallId)
-	if not values.is_string(call_id) or call_id == "" then
+	local call_id = update.toolCallId
+	if type(call_id) ~= "string" or call_id == "" then
 		return nil
 	end
 	local record = self.tools[call_id]
@@ -148,31 +140,31 @@ function TurnEvents:tool(update)
 	if is_subagent_launch(record) then
 		self.subagent_calls[call_id] = true
 	end
-	local status = values.opt(update.status)
+	local status = update.status
 	local is_completed = (status == "completed")
 	local is_failed = (status == "failed")
 	if not first and not is_completed and not is_failed then
 		return nil
 	end
-	local name = values.nonempty_string(values.opt(record.name))
-		or values.nonempty_string(values.opt(record.title))
-		or values.nonempty_string(values.opt(record.kind))
+	local name = values.nonempty_string(record.name)
+		or values.nonempty_string(record.title)
+		or values.nonempty_string(record.kind)
 		or "tool"
 	local arguments = values.opt(record.rawInput)
 	local output = values.opt(record.rawOutput)
 	local detail
-	if name == "call_mcp_tool" and values.is_table(arguments) and not bcn.json.is_array(arguments) then
+	if name == "call_mcp_tool" and type(arguments) == "table" and not bcn.json.is_array(arguments) then
 		detail = {
 			kind = "mcp",
 			server = values.opt(arguments.ServerName),
 			tool = values.opt(arguments.ToolName),
 			arguments = bcn.json.strip_nulls(arguments.Arguments),
-			result = values.is_string(output) and output or nil,
+			result = type(output) == "string" and output or nil,
 		}
-	elseif values.opt(record.kind) == "execute"
-		and values.is_table(arguments)
-		and values.is_string(values.opt(arguments.CommandLine)) then
-		local result = values.is_table(output) and output or EMPTY
+	elseif record.kind == "execute"
+		and type(arguments) == "table"
+		and type(arguments.CommandLine) == "string" then
+		local result = type(output) == "table" and output or EMPTY
 		detail = {
 			kind = "command",
 			command = arguments.CommandLine,
@@ -199,11 +191,11 @@ function TurnEvents:tool(update)
 	if is_completed then
 		terminal = { type = "tool.completed", call = call }
 	elseif is_failed then
-		local err_msg = values.is_table(output) and values.opt(output.error) or nil
+		local err_msg = type(output) == "table" and output.error or nil
 		terminal = {
 			type = "tool.failed",
 			call = call,
-			error_message = values.is_string(err_msg) and err_msg or nil,
+			error_message = type(err_msg) == "string" and err_msg or nil,
 		}
 	end
 	if started ~= nil then
@@ -223,41 +215,48 @@ local NON_RECOVERY_UPDATES = {
 -- update projects a native ACP sessionUpdate into 0, 1, or 2 Harness event payloads
 -- via multi-return so hot token deltas avoid allocating a single-element wrapper array.
 function TurnEvents:update(data)
-	local event = values.opt(data.sessionUpdate)
-	local err_msg = executor_error(data)
-	if err_msg ~= nil then
-		self.trailing_error = err_msg
-	elseif not NON_RECOVERY_UPDATES[event] then
-		self.trailing_error = nil
-	end
+	local event = data.sessionUpdate
 	if event == "agent_message_chunk" or event == "agent_thought_chunk" then
-		local content = values.opt(data.content)
-		if values.is_table(content) and values.opt(content.type) == "text" and values.is_string(values.opt(content.text)) then
-			if content.text ~= "" then
+		local content = data.content
+		if type(content) == "table" and content.type == "text" and type(content.text) == "string" then
+			local text = content.text
+			if event == "agent_message_chunk" then
+				self.trailing_error = executor_error_text(text)
+			else
+				self.trailing_error = nil
+			end
+			if text ~= "" then
 				self.reply_open = true
 			end
 			return {
 				type = "content.delta",
 				kind = event == "agent_message_chunk" and "agent_message" or "reasoning_text",
-				text = content.text,
+				text = text,
 			}
 		end
+		self.trailing_error = nil
 		return nil
-	elseif event == "plan" then
-		local entries = values.opt(data.entries)
-		local parts = {}
-		if values.is_table(entries) then
+	end
+	if not NON_RECOVERY_UPDATES[event] then
+		self.trailing_error = nil
+	end
+	if event == "plan" then
+		local entries = data.entries
+		local text = ""
+		if type(entries) == "table" and #entries > 0 then
+			local parts = table.create(#entries)
 			for i = 1, #entries do
 				local entry = entries[i]
-				if values.is_table(entry) and values.is_string(values.opt(entry.content)) then
+				if type(entry) == "table" and type(entry.content) == "string" then
 					parts[#parts + 1] = entry.content
 				end
 			end
+			text = table.concat(parts, "\n")
 		end
 		return {
 			type = "content.delta",
 			kind = "plan",
-			text = table.concat(parts, "\n"),
+			text = text,
 		}
 	elseif event == "tool_call" or event == "tool_call_update" then
 		return self:tool(data)

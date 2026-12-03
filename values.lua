@@ -3,13 +3,11 @@ local bcn = require "bcn"
 
 local values = {}
 
+local DEFAULT_TIMEOUT_MS <const> = 600000
+
 -- EMPTY is a shared read-only empty table for defaulting missing objects without
 -- allocating. Never write into it.
 values.EMPTY = {}
-
-function values.is_null(v)
-	return v == nil or v == bcn.json.null
-end
 
 function values.opt(v)
 	if v == nil or v == bcn.json.null then
@@ -18,23 +16,11 @@ function values.opt(v)
 	return v
 end
 
-function values.is_string(v)
-	return type(v) == "string"
-end
-
 function values.nonempty_string(v)
 	if type(v) == "string" and v ~= "" then
 		return v
 	end
 	return nil
-end
-
-function values.is_bool(v)
-	return type(v) == "boolean"
-end
-
-function values.is_table(v)
-	return type(v) == "table"
 end
 
 function values.is_int(v)
@@ -46,18 +32,26 @@ function values.is_number(v)
 end
 
 function values.starts_with(s, prefix)
-	return type(s) == "string" and s:find(prefix, 1, true) == 1
+	if type(s) ~= "string" then
+		return false
+	end
+	local n = #prefix
+	if n == 0 then
+		return true
+	end
+	return #s >= n and s:byte(1) == prefix:byte(1) and s:sub(1, n) == prefix
 end
 
 function values.ends_with(s, suffix)
 	if type(s) ~= "string" or type(suffix) ~= "string" then
 		return false
 	end
-	if #suffix == 0 then
+	local n = #suffix
+	if n == 0 then
 		return true
 	end
-	local start = #s - #suffix + 1
-	return start >= 1 and s:find(suffix, start, true) == start
+	local start = #s - n + 1
+	return start >= 1 and s:byte(start) == suffix:byte(1) and s:find(suffix, start, true) == start
 end
 
 function values.copy_shallow(t)
@@ -73,12 +67,12 @@ end
 function values.clamp_timeout_ms(timeout_ms, default_ms)
 	local ms = tonumber(timeout_ms)
 	if ms == nil or ms ~= ms or ms == math.huge then
-		ms = default_ms or 600000
+		ms = default_ms or DEFAULT_TIMEOUT_MS
 	end
 	if ms < 0 then
 		ms = 0
 	end
-	local max_ms = bcn.timer_max_delay_ms or 3600000
+	local max_ms = bcn.timer_max_delay_ms
 	if ms > max_ms then
 		ms = max_ms
 	end
@@ -89,11 +83,11 @@ function values.truncate_chars(s, max_chars, suffix)
 	if type(s) ~= "string" or max_chars <= 0 then
 		return ""
 	end
+	if #s <= max_chars then
+		return s
+	end
 	local len = utf8.len(s)
 	if len == nil then
-		if #s <= max_chars then
-			return s
-		end
 		return s:sub(1, max_chars - 1) .. (suffix or "…")
 	end
 	if len <= max_chars then

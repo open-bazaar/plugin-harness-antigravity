@@ -17,6 +17,15 @@ local DEFERRED_POLL_MS <const> = 1000
 local DEFERRED_QUIET_MS <const> = 500
 local POST_WORK_WAKE_GRACE_MS <const> = 3000
 local DEFERRED_REPLY_TIMEOUT_MS <const> = 900000
+local DEFAULT_STARTUP_TIMEOUT_S <const> = 60
+local DEFAULT_SHUTDOWN_TIMEOUT_S <const> = 5
+local DEFAULT_TURN_TIMEOUT_MS <const> = 600000
+local DEFAULT_RECONCILE_TIMEOUT_MS <const> = 60000
+local SESSION_CLOSE_TIMEOUT_MS <const> = 5000
+local FORCE_CLOSE_WAIT_MS <const> = 500
+local MCP_DISCOVERY_DELAY_MS <const> = 2000
+local RPC_METHOD_NOT_FOUND <const> = -32601
+local RPC_INVALID_PARAMS <const> = -32602
 
 local STARTED_PAYLOAD = { type = "started", event_name = "session/prompt" }
 local COMPLETED_PAYLOAD = { type = "completed", event_name = "session/prompt" }
@@ -41,14 +50,14 @@ local ACTION_KIND_MAP = {
 }
 
 local function approval_action(tool, arguments)
-	if values.opt(tool.name) == "call_mcp_tool" and values.is_table(arguments) then
-		local server = values.nonempty_string(values.opt(arguments.ServerName))
-		local mcp_tool = values.nonempty_string(values.opt(arguments.ToolName))
+	if tool.name == "call_mcp_tool" and type(arguments) == "table" then
+		local server = values.nonempty_string(arguments.ServerName)
+		local mcp_tool = values.nonempty_string(arguments.ToolName)
 		if server ~= nil and mcp_tool ~= nil then
 			return "mcp__" .. server .. "__" .. mcp_tool
 		end
 	end
-	local kind = values.nonempty_string(values.opt(tool.kind))
+	local kind = values.nonempty_string(tool.kind)
 	if kind ~= nil then
 		return ACTION_KIND_MAP[kind] or kind
 	end
@@ -59,14 +68,15 @@ local function approval_details(params, tool, arguments, action)
 	-- Copy the top-level table so mutating approval fields never mutates
 	-- copy-on-write strip_nulls(params) / packet.params.
 	local details = values.copy_shallow(bcn.json.strip_nulls(params))
-	local kind = values.opt(tool.kind)
-	local name = values.opt(tool.name)
-	local title = values.opt(tool.title)
+	local kind = tool.kind
+	local name = tool.name
+	local title = tool.title
+	local has_args = type(arguments) == "table"
 	if kind == "execute" then
 		if details.command == nil then
-			local command = values.is_table(arguments) and values.opt(arguments.CommandLine) or nil
-			local trimmed_cmd = values.is_string(command) and bcn.text.trim(command) or ""
-			if trimmed_cmd == "" and values.is_string(title) then
+			local command = has_args and arguments.CommandLine or nil
+			local trimmed_cmd = type(command) == "string" and bcn.text.trim(command) or ""
+			if trimmed_cmd == "" and type(title) == "string" then
 				trimmed_cmd = bcn.text.trim(title)
 			end
 			if trimmed_cmd ~= "" then
@@ -74,15 +84,15 @@ local function approval_details(params, tool, arguments, action)
 			end
 		end
 		if details.cwd == nil then
-			local cwd = values.is_table(arguments) and values.opt(arguments.Cwd) or nil
-			local trimmed_cwd = values.is_string(cwd) and bcn.text.trim(cwd) or ""
+			local cwd = has_args and arguments.Cwd or nil
+			local trimmed_cwd = type(cwd) == "string" and bcn.text.trim(cwd) or ""
 			if trimmed_cwd ~= "" then
 				details.cwd = trimmed_cwd
 			end
 		end
 		if details.reason == nil then
-			local summary = values.is_table(arguments) and values.opt(arguments.toolSummary) or nil
-			if values.is_string(summary) then
+			local summary = has_args and arguments.toolSummary or nil
+			if type(summary) == "string" then
 				local trimmed = bcn.text.trim(summary)
 				if trimmed ~= "" and trimmed ~= details.command then
 					details.reason = values.truncate_chars(trimmed, MAX_APPROVAL_DETAIL, "…")
@@ -92,7 +102,7 @@ local function approval_details(params, tool, arguments, action)
 		return details
 	end
 
-	if details.reason == nil and values.is_string(title) then
+	if details.reason == nil and type(title) == "string" then
 		local trimmed_title = bcn.text.trim(title)
 		if trimmed_title ~= "" then
 			details.reason = values.truncate_chars(trimmed_title, MAX_APPROVAL_DETAIL, "…")
@@ -103,14 +113,14 @@ local function approval_details(params, tool, arguments, action)
 		if details.tool_name == nil then
 			details.tool_name = action
 		end
-		if details.tool_input == nil and values.is_table(arguments) then
+		if details.tool_input == nil and has_args then
 			raw_input = values.opt(arguments.Arguments)
 			if raw_input == nil then
 				raw_input = arguments
 			end
 		end
 	else
-		if details.tool_name == nil and values.is_string(name) then
+		if details.tool_name == nil and type(name) == "string" then
 			local trimmed_name = bcn.text.trim(name)
 			if trimmed_name ~= "" then
 				details.tool_name = trimmed_name
@@ -122,7 +132,7 @@ local function approval_details(params, tool, arguments, action)
 	end
 	if raw_input ~= nil then
 		local ok, encoded = pcall(bcn.json.encode, raw_input)
-		if ok and values.is_string(encoded) and encoded ~= "" then
+		if ok and type(encoded) == "string" and encoded ~= "" then
 			details.tool_input = values.truncate_chars(encoded, MAX_APPROVAL_DETAIL, "…")
 		end
 	end
@@ -131,7 +141,7 @@ end
 
 local function attachment_block(attachment)
 	local path = tostring(attachment.path or "")
-	local mime = values.nonempty_string(values.opt(attachment.media_type))
+	local mime = values.nonempty_string(attachment.media_type)
 	if mime == nil then
 		local guessed = bcn.mime.type(path)
 		if guessed ~= "" then
@@ -165,9 +175,9 @@ end
 
 local function extract_background_task_id(output)
 	local text = nil
-	if values.is_string(output) then
+	if type(output) == "string" then
 		text = output
-	elseif values.is_table(output) and values.is_string(values.opt(output.output)) then
+	elseif type(output) == "table" and type(output.output) == "string" then
 		text = output.output
 	end
 	if text == nil then
@@ -232,15 +242,7 @@ function Turn:attach(model)
 	end
 end
 
-function Turn:build_event(payload, event_name, packet)
-	local raw = nil
-	if packet ~= nil and packet.raw ~= nil then
-		raw = packet.raw_clean
-		if raw == nil then
-			raw = bcn.json.strip_nulls(packet.raw)
-			packet.raw_clean = raw
-		end
-	end
+function Turn:build_event(payload, event_name, raw)
 	return {
 		session_id = self.connection.session.id,
 		provider_session_id = self.connection.session.provider_thread_id,
@@ -253,8 +255,8 @@ function Turn:build_event(payload, event_name, packet)
 	}
 end
 
-function Turn:emit(payload, event_name, packet)
-	local ev = self:build_event(payload, event_name, packet)
+function Turn:emit(payload, event_name, raw)
+	local ev = self:build_event(payload, event_name, raw)
 	if self.attached then
 		self:send_raw(ev)
 	else
@@ -278,7 +280,7 @@ function Turn:finish(payload, packet)
 	self.finished = true
 	self.completed = (payload.type == "completed")
 	self:wake_settle()
-	self:emit(payload, payload.event_name, packet)
+	self:emit(payload, payload.event_name, packet ~= nil and bcn.json.strip_nulls(packet) or nil)
 	if self.attached and not self.eof_sent then
 		self.eof_sent = true
 		self:send_raw(nil)
@@ -332,14 +334,16 @@ function Turn:handle_update(update, event_name, packet)
 	local had_outliving = self.prompt_settled and is_tool_event and self.events:has_outliving_tools() or false
 	local ev1, ev2 = self.events:update(update)
 	if ev1 ~= nil then
-		self:emit(ev1, event_name, packet)
+		local raw = bcn.json.strip_nulls(packet)
+		self:emit(ev1, event_name, raw)
 		if ev2 ~= nil then
-			self:emit(ev2, event_name, packet)
+			self:emit(ev2, event_name, raw)
 		end
 	end
 	if is_tool_event then
-		for cid in pairs(self.events.subagent_calls) do
-			self.connection.subagent_calls[cid] = true
+		local call_id = update.toolCallId
+		if call_id ~= nil and self.events.subagent_calls[call_id] then
+			self.connection.subagent_calls[call_id] = true
 		end
 	end
 	if not self.prompt_settled then
@@ -347,8 +351,8 @@ function Turn:handle_update(update, event_name, packet)
 	end
 	local now = bcn.monotonic_ms()
 	if event_name == "agent_message_chunk" or event_name == "agent_thought_chunk" then
-		local content = values.opt(update.content)
-		if values.is_table(content) and values.nonempty_string(values.opt(content.text)) ~= nil then
+		local content = update.content
+		if type(content) == "table" and values.nonempty_string(content.text) ~= nil then
 			if self.events.trailing_error ~= nil then
 				self.post_settle_reply_open = false
 				self.post_work_grace_deadline_ms = nil
@@ -408,7 +412,7 @@ function Turn:wait_or_wake(delay_ms)
 	end
 	local co = coroutine.running()
 	self.settle_co = co
-	bcn.sleep(math.max(1, math.floor(delay_ms)), co)
+	bcn.sleep(math.max(1, delay_ms), co)
 	if self.settle_co == co then
 		self.settle_co = nil
 	end
@@ -425,14 +429,13 @@ function Turn:settle_loop()
 
 			local has_open_tools = self.events:has_outliving_tools()
 			local has_incoming = self.connection.process:has_incoming()
-			local subagents = state_mod.active_subagent_calls(
+			local has_subagents = state_mod.has_active_subagent(
 				self.connection.session.provider_thread_id,
 				self.events.subagent_calls
 			)
 			if not self:still_settling() then
 				return
 			end
-			local has_subagents = (#subagents > 0)
 			if has_subagents then
 				saw_subagents = true
 			elseif saw_subagents then
@@ -542,10 +545,10 @@ function Turn:reply(identifier, packet)
 		self.pending_count = self.pending_count - 1
 	end
 	self.replies[identifier] = packet
-	if values.is_table(packet.result) then
-		local usage = values.opt(packet.result.usage)
-		if values.is_table(usage) then
-			self:emit(self.connection.usage:account(usage), "session/prompt", packet)
+	if type(packet.result) == "table" then
+		local usage = packet.result.usage
+		if type(usage) == "table" then
+			self:emit(self.connection.usage:account(usage), "session/prompt", bcn.json.strip_nulls(packet))
 		end
 	end
 	if self.pending_count > 0 then
@@ -567,13 +570,13 @@ function Turn:reply(identifier, packet)
 		for i = #keys, 1, -1 do
 			local k = keys[i]
 			local r = self.replies[k]
-			if k == first or r.error == nil or r.error.code ~= -32602 then
+			if k == first or type(r.error) ~= "table" or r.error.code ~= RPC_INVALID_PARAMS then
 				final = r
 				break
 			end
 		end
 	end
-	if final.error ~= nil then
+	if type(final.error) == "table" then
 		self:finish({
 			type = "failed",
 			event_name = "session/prompt",
@@ -653,25 +656,28 @@ local function new_connection(owner, request, session, usage)
 		background_task_ids = {}, -- task_id -> true
 		watch_stopped = false,
 		watcher = nil,
-		close_task = nil,
+		close_started = false,
+		close_done = false,
+		close_forced = false,
+		close_waiters = {},
 	}, Connection)
 end
 
 function Connection:observe_tool(update)
-	local call_id = values.nonempty_string(values.opt(update.toolCallId))
+	local call_id = values.nonempty_string(update.toolCallId)
 	if call_id == nil then
 		return
 	end
-	local name = values.opt(update.name)
-	local kind = values.opt(update.kind)
-	local status = values.opt(update.status)
+	local name = update.name
+	local kind = update.kind
+	local status = update.status
 	local is_exec = (name == "run_command" or name == "schedule" or kind == "execute")
 	if status == "in_progress" and is_exec then
 		self.active_commands[call_id] = true
 	elseif status == "completed" or status == "failed" then
 		self.active_commands[call_id] = nil
 		if status == "completed" then
-			local bg_id = extract_background_task_id(values.opt(update.rawOutput))
+			local bg_id = extract_background_task_id(update.rawOutput)
 			if bg_id ~= nil then
 				self.background_task_ids[bg_id] = true
 			end
@@ -682,14 +688,15 @@ end
 function Connection:receive(packet)
 	local turn = self.turn
 	if packet.method == "session/update" then
-		if values.opt(packet.params.sessionId) ~= self.session.provider_thread_id then
+		local params = packet.params
+		if type(params) ~= "table" or params.sessionId ~= self.session.provider_thread_id then
 			return
 		end
-		local update = values.opt(packet.params.update)
-		if not values.is_table(update) then
+		local update = params.update
+		if type(update) ~= "table" then
 			return
 		end
-		local event_name = values.opt(update.sessionUpdate)
+		local event_name = update.sessionUpdate
 		if event_name == "tool_call" or event_name == "tool_call_update" then
 			self:observe_tool(update)
 		elseif event_name == "config_option_update" then
@@ -700,7 +707,7 @@ function Connection:receive(packet)
 		end
 	elseif turn ~= nil
 		and not turn.finished
-		and packet.method == nil
+		and values.opt(packet.method) == nil
 		and values.is_int(packet.id)
 		and turn.pending[packet.id] then
 		turn:reply(packet.id, packet)
@@ -709,26 +716,28 @@ end
 
 function Connection:answer(packet)
 	if packet.method ~= "session/request_permission" then
-		error(errors.rpc("ACP client method is unavailable: " .. tostring(packet.method), -32601), 0)
+		error(errors.rpc("ACP client method is unavailable: " .. tostring(packet.method), RPC_METHOD_NOT_FOUND), 0)
 	end
+	local params = packet.params
 	local turn = self.turn
 	if turn == nil
 		or turn.cancel_requested
 		or (turn.finished and not turn.completed)
-		or values.opt(packet.params.sessionId) ~= self.session.provider_thread_id then
+		or type(params) ~= "table"
+		or params.sessionId ~= self.session.provider_thread_id then
 		return CANCELLED_OUTCOME
 	end
 
-	local raw_options = values.opt(packet.params.options)
-	if not values.is_table(raw_options) or not bcn.json.is_array(raw_options) then
+	local raw_options = params.options
+	if type(raw_options) ~= "table" or not bcn.json.is_array(raw_options) then
 		return CANCELLED_OUTCOME
 	end
 	local options = {}
 	for i = 1, #raw_options do
 		local opt_item = raw_options[i]
-		if values.is_table(opt_item)
-			and values.is_string(values.opt(opt_item.kind))
-			and values.is_string(values.opt(opt_item.optionId)) then
+		if type(opt_item) == "table"
+			and type(opt_item.kind) == "string"
+			and type(opt_item.optionId) == "string" then
 			options[opt_item.kind] = opt_item.optionId
 		end
 	end
@@ -745,14 +754,14 @@ function Connection:answer(packet)
 	local reject = options.reject_once or options.reject_always
 	local choice = reject
 	if #allowed_scopes > 0 then
-		local raw_tool = values.opt(packet.params.toolCall)
-		local tool = values.is_table(raw_tool) and raw_tool or EMPTY
-		local raw_input = values.opt(tool.rawInput)
-		local raw_args = values.opt(tool.args)
-		local arguments = (values.is_table(raw_input) and not bcn.json.is_array(raw_input)) and raw_input
-			or ((values.is_table(raw_args) and not bcn.json.is_array(raw_args)) and raw_args or nil)
+		local raw_tool = params.toolCall
+		local tool = type(raw_tool) == "table" and raw_tool or EMPTY
+		local raw_input = tool.rawInput
+		local raw_args = tool.args
+		local arguments = (type(raw_input) == "table" and not bcn.json.is_array(raw_input)) and raw_input
+			or ((type(raw_args) == "table" and not bcn.json.is_array(raw_args)) and raw_args or nil)
 		local action = approval_action(tool, arguments)
-		local details = approval_details(packet.params, tool, arguments, action)
+		local details = approval_details(params, tool, arguments, action)
 		local active_before = not turn.finished
 		local ok, result = pcall(bcn.call, self.owner.agent_address, "request_approval", {
 			request_id = tostring(packet.id),
@@ -770,7 +779,7 @@ function Connection:answer(packet)
 		if turn.cancel_requested or (active_before and turn.finished) then
 			return CANCELLED_OUTCOME
 		end
-		if values.is_table(result) and values.opt(result.decision) == "approved" then
+		if type(result) == "table" and result.decision == "approved" then
 			local scope = values.opt(result.scope) or "once"
 			choice = allow[scope] or reject
 		end
@@ -822,23 +831,108 @@ function Connection:submit(turn, prompt)
 	self:disconnected(err)
 end
 
+function Connection:signal_close_done()
+	if self.close_done then
+		return
+	end
+	self.close_done = true
+	local waiters = self.close_waiters
+	self.close_waiters = {}
+	for i = 1, #waiters do
+		local w = waiters[i]
+		if w.waiting then
+			w.waiting = false
+			bcn.wakeup(w.co)
+		end
+	end
+end
+
+function Connection:wait_close(wait_ms)
+	if self.close_done then
+		return true
+	end
+	if wait_ms ~= nil and wait_ms <= 0 then
+		return false
+	end
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
+	self.close_waiters[#self.close_waiters + 1] = state
+	if not self.close_done then
+		if wait_ms ~= nil then
+			bcn.sleep(wait_ms, co)
+		else
+			bcn.wait(co)
+		end
+	end
+	state.waiting = false
+	return self.close_done
+end
+
+function Connection:force_close()
+	self.close_forced = true
+	if self.process ~= nil then
+		self.process:close(0, false)
+		self.process:force_kill()
+	end
+end
+
+function Connection:close(timeout_ms, wait)
+	self.owner:stop_watch(self)
+	if self.turn ~= nil then
+		self.turn.cancel_requested = true
+		self.turn:wake_settle()
+	end
+	if self.process == nil then
+		self:signal_close_done()
+		return true
+	end
+	if not self.close_started then
+		self.close_started = true
+		local budget = timeout_ms
+		local proc = self.process
+		local provider_thread_id = self.session.provider_thread_id
+		bcn.fork(function()
+			pcall(function()
+				local deadline = bcn.monotonic_ms() + budget
+				if not self.close_forced and budget > 0 and proc:is_running() and provider_thread_id ~= nil then
+					local close_budget = math.min(budget, SESSION_CLOSE_TIMEOUT_MS)
+					pcall(proc.request, proc, "session/close", {
+						sessionId = provider_thread_id,
+					}, close_budget)
+				end
+				local remaining = self.close_forced and 0 or math.max(0, deadline - bcn.monotonic_ms())
+				proc:close(remaining, false)
+				if self.close_forced then
+					proc:force_kill()
+				end
+				proc:wait_close(nil)
+			end)
+			self:signal_close_done()
+		end)
+	end
+	if wait ~= false then
+		return self:wait_close(timeout_ms)
+	end
+	return self.close_done
+end
+
 local AntigravityHarness = {}
 AntigravityHarness.__index = AntigravityHarness
 
 function runtime_mod.new(input, options)
 	options = options or {}
-	local startup_sec = tonumber(input.startup_timeout) or 60
-	local shutdown_sec = tonumber(input.shutdown_timeout) or 5
+	local startup_sec = tonumber(input.startup_timeout) or DEFAULT_STARTUP_TIMEOUT_S
+	local shutdown_sec = tonumber(input.shutdown_timeout) or DEFAULT_SHUTDOWN_TIMEOUT_S
 	return setmetatable({
 		input = input,
 		agent_address = ".agent." .. input.agent_id,
-		startup_timeout_ms = values.clamp_timeout_ms(startup_sec * 1000, 60000),
-		shutdown_timeout_ms = values.clamp_timeout_ms(shutdown_sec * 1000, 5000),
-		model = values.nonempty_string(values.opt(options.model)),
-		effort = values.nonempty_string(values.opt(options.effort)),
-		api_key = values.nonempty_string(values.opt(options.api_key)),
+		startup_timeout_ms = values.clamp_timeout_ms(startup_sec * 1000, DEFAULT_STARTUP_TIMEOUT_S * 1000),
+		shutdown_timeout_ms = values.clamp_timeout_ms(shutdown_sec * 1000, DEFAULT_SHUTDOWN_TIMEOUT_S * 1000),
+		model = values.nonempty_string(options.model),
+		effort = values.nonempty_string(options.effort),
+		api_key = values.nonempty_string(options.api_key),
 		sessions = {}, -- session_id -> Connection
-		closing = {}, -- list of close handles
+		closing = {}, -- list of closing Connection objects
 		stopping = false,
 	}, AntigravityHarness)
 end
@@ -855,22 +949,18 @@ function AntigravityHarness:stop_watch(connection)
 	end
 end
 
-local function resolve_watch_path(workspace, candidate)
-	if candidate:sub(1, 2) == "~/" then
-		return candidate
-	end
-	local ws_base = values.nonempty_string(workspace)
-	if ws_base == nil then
+local function resolve_watch_path(ws_base, candidate)
+	if ws_base == nil or candidate:sub(1, 2) == "~/" then
 		return candidate
 	end
 	return bcn.path.join(ws_base, candidate)
 end
 
 function AntigravityHarness:start_watch(session_id, connection)
-	local workspace = values.is_table(connection.request) and values.opt(connection.request.workspace) or nil
-	local paths = {}
+	local ws_base = type(connection.request) == "table" and values.nonempty_string(connection.request.workspace) or nil
+	local paths = table.create(#WATCH_CANDIDATES)
 	for i = 1, #WATCH_CANDIDATES do
-		paths[i] = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
+		paths[i] = resolve_watch_path(ws_base, WATCH_CANDIDATES[i])
 	end
 	local ok, watcher = pcall(fs.watch, paths)
 	if not ok or watcher == nil then
@@ -900,111 +990,44 @@ end
 
 function AntigravityHarness:close_connection(connection, timeout_ms)
 	if connection == nil then
-		return nil
+		return true
 	end
-	self:stop_watch(connection)
-	if connection.turn ~= nil then
-		connection.turn.cancel_requested = true
-		connection.turn:wake_settle()
+	local track = not connection.close_started and connection.process ~= nil
+	local done = connection:close(timeout_ms, false)
+	if track then
+		self.closing[#self.closing + 1] = connection
 	end
-	if connection.close_task ~= nil then
-		return connection.close_task
-	end
-	if connection.process == nil then
-		return nil
-	end
-	local budget = values.clamp_timeout_ms(timeout_ms, self.shutdown_timeout_ms)
-	local proc = connection.process
-	local provider_thread_id = connection.session.provider_thread_id
-	local finished = false
-	local forced = false
-	local proc_task = nil
-	local waiters = {}
-	local function signal_done()
-		if finished then
-			return
-		end
-		finished = true
-		local pending = waiters
-		waiters = {}
-		for i = 1, #pending do
-			local w = pending[i]
-			if w.waiting then
-				w.waiting = false
-				bcn.wakeup(w.co)
-			end
-		end
-	end
-	bcn.fork(function()
-		pcall(function()
-			local deadline = bcn.monotonic_ms() + budget
-			if not forced and budget > 0 and proc:is_running() and provider_thread_id ~= nil then
-				local close_budget = math.min(budget, 5000)
-				pcall(proc.request, proc, "session/close", {
-					sessionId = provider_thread_id,
-				}, close_budget)
-			end
-			local remaining = forced and 0 or math.max(0, deadline - bcn.monotonic_ms())
-			if proc_task == nil then
-				proc_task = proc:close(remaining)
-			end
-			if forced then
-				proc_task.force()
-			end
-			proc_task.wait(nil)
-		end)
-		signal_done()
-	end)
-	local task = {
-		done = function()
-			return finished
-		end,
-		force = function()
-			forced = true
-			if proc_task == nil then
-				proc_task = proc:close(0)
-			end
-			proc_task.force()
-		end,
-		wait = function(wait_ms)
-			if finished then
-				return true
-			end
-			local wait_budget = wait_ms ~= nil and values.clamp_timeout_ms(wait_ms, 0) or nil
-			if wait_budget ~= nil and wait_budget <= 0 then
-				return false
-			end
-			local state = { co = coroutine.running(), waiting = true }
-			waiters[#waiters + 1] = state
-			if not finished then
-				if wait_budget ~= nil then
-					bcn.sleep(wait_budget, state.co)
-				else
-					bcn.wait(state.co)
-				end
-			end
-			state.waiting = false
-			return finished
-		end,
-	}
-	connection.close_task = task
-	self.closing[#self.closing + 1] = task
-	return task
+	return done
 end
 
 function AntigravityHarness:prune_closing()
 	local closing = self.closing
 	local w = 0
 	for i = 1, #closing do
-		local task = closing[i]
-		if not task.done() then
+		local conn = closing[i]
+		if not conn.close_done then
 			w = w + 1
-			closing[w] = task
+			closing[w] = conn
 		end
 	end
 	for i = w + 1, #closing do
 		closing[i] = nil
 	end
+end
+
+local function apply_config_option(proc, session_id, configured, key, value, remaining)
+	if value == nil or events.current_option(configured, key) == value then
+		return configured
+	end
+	configured = proc:request("session/set_config_option", {
+		sessionId = session_id,
+		configId = key,
+		value = value,
+	}, remaining())
+	if events.current_option(configured, key) ~= value then
+		error(errors.protocol("Antigravity did not select " .. key .. "=" .. tostring(value)), 0)
+	end
+	return configured
 end
 
 function AntigravityHarness:open(request, session, usage, timeout_ms)
@@ -1019,7 +1042,7 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 		env.GEMINI_API_KEY = self.api_key
 	end
 
-	local budget = math.min(values.clamp_timeout_ms(timeout_ms, self.startup_timeout_ms), self.startup_timeout_ms)
+	local budget = math.min(timeout_ms, self.startup_timeout_ms)
 	local deadline = bcn.monotonic_ms() + budget
 	local function remaining()
 		local rem = deadline - bcn.monotonic_ms()
@@ -1056,16 +1079,15 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 		})
 		connection.process = proc
 
-		local ver = (bcn.instance and bcn.instance.version) or "0.4.0-rc.1"
 		local initialized = proc:request("initialize", {
 			protocolVersion = 1,
 			clientCapabilities = {},
 			clientInfo = {
 				name = "bazaar-contrib-antigravity",
-				version = tostring(ver),
+				version = bcn.instance.version,
 			},
 		}, remaining())
-		if values.opt(initialized.protocolVersion) ~= 1 then
+		if initialized.protocolVersion ~= 1 then
 			error(errors.protocol("Antigravity did not negotiate ACP v1"), 0)
 		end
 
@@ -1073,15 +1095,15 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 			cwd = tostring(request.workspace),
 			mcpServers = bcn.json.array({}),
 		}
-		if values.is_table(request.instructions) and #request.instructions > 0 then
-			local caps = values.opt(initialized.agentCapabilities)
-			local meta = values.is_table(caps) and values.opt(caps._meta) or nil
-			local native = values.is_table(meta) and values.opt(meta.antigravity) or nil
-			local sys_prompt = values.is_table(native) and values.opt(native.systemPrompt) or nil
-			if not values.is_table(sys_prompt) or values.opt(sys_prompt.append) ~= true then
+		if type(request.instructions) == "table" and #request.instructions > 0 then
+			local caps = initialized.agentCapabilities
+			local meta = type(caps) == "table" and caps._meta or nil
+			local native = type(meta) == "table" and meta.antigravity or nil
+			local sys_prompt = type(native) == "table" and native.systemPrompt or nil
+			if type(sys_prompt) ~= "table" or sys_prompt.append ~= true then
 				error(errors.protocol("Antigravity cannot append BCN session instructions"), 0)
 			end
-			local parts = {}
+			local parts = table.create(#request.instructions)
 			for i = 1, #request.instructions do
 				parts[i] = tostring(request.instructions[i])
 			end
@@ -1095,9 +1117,9 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 		end
 
 		local configured
-		if values.nonempty_string(values.opt(session.provider_thread_id)) == nil then
+		if values.nonempty_string(session.provider_thread_id) == nil then
 			configured = proc:request("session/new", params, remaining())
-			local sid = values.nonempty_string(values.opt(configured.sessionId))
+			local sid = values.nonempty_string(configured.sessionId)
 			if sid == nil then
 				error(errors.protocol("Antigravity session/new missing sessionId"), 0)
 			end
@@ -1106,36 +1128,22 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 			source:set_provider_session_id(sid)
 			-- agy discovers globally configured MCP tools after session/new.
 			local rem = remaining()
-			bcn.sleep(math.min(2000, rem))
+			bcn.sleep(math.min(MCP_DISCOVERY_DELAY_MS, rem))
 		else
 			params.sessionId = session.provider_thread_id
 			configured = proc:request("session/resume", params, remaining())
 		end
 
-		local config_targets = {
-			{ key = "model", value = self.model },
-			{ key = "thought_level", value = self.effort },
-		}
-		for i = 1, #config_targets do
-			local item = config_targets[i]
-			if item.value ~= nil and events.current_option(configured, item.key) ~= item.value then
-				configured = proc:request("session/set_config_option", {
-					sessionId = connection.session.provider_thread_id,
-					configId = item.key,
-					value = item.value,
-				}, remaining())
-				if events.current_option(configured, item.key) ~= item.value then
-					error(errors.protocol("Antigravity did not select " .. item.key .. "=" .. tostring(item.value)), 0)
-				end
-			end
-		end
+		local provider_sid = connection.session.provider_thread_id
+		configured = apply_config_option(proc, provider_sid, configured, "model", self.model, remaining)
+		configured = apply_config_option(proc, provider_sid, configured, "thought_level", self.effort, remaining)
 		connection.model = events.current_option(configured, "model")
 		self:start_watch(connection.session.id, connection)
 	end)
 	if not ok then
 		self:stop_watch(connection)
 		if connection.process ~= nil then
-			pcall(connection.process.aclose, connection.process, self.shutdown_timeout_ms)
+			pcall(connection.process.close, connection.process, self.shutdown_timeout_ms)
 		end
 		error(err, 0)
 	end
@@ -1143,14 +1151,12 @@ function AntigravityHarness:open(request, session, usage, timeout_ms)
 end
 
 function AntigravityHarness:start_session(request, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 600000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
 	local previous = self.sessions[request.id]
 	self.sessions[request.id] = nil
 	if previous ~= nil then
-		local task = self:close_connection(previous, budget)
-		if task ~= nil then
-			task.wait(budget)
-		end
+		self:close_connection(previous, budget)
+		previous:wait_close(budget)
 	end
 	self:prune_closing()
 
@@ -1169,7 +1175,7 @@ function AntigravityHarness:start_session(request, timeout_ms)
 end
 
 function AntigravityHarness:reconcile_session(session, turn, stream_id, _has_approval, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_RECONCILE_TIMEOUT_MS)
 	local connection = self.sessions[session.id]
 	if connection == nil then
 		return {
@@ -1208,10 +1214,8 @@ function AntigravityHarness:reconcile_session(session, turn, stream_id, _has_app
 		}
 	end
 	if connection.process == nil or not connection.process:is_running() then
-		local task = self:close_connection(connection, budget)
-		if task ~= nil then
-			task.wait(budget)
-		end
+		self:close_connection(connection, budget)
+		connection:wait_close(budget)
 		local ok, reopened = pcall(self.open, self, connection.request, connection.session, connection.usage, budget)
 		if not ok then
 			return {
@@ -1232,7 +1236,7 @@ function AntigravityHarness:reconcile_session(session, turn, stream_id, _has_app
 end
 
 function AntigravityHarness:start_turn(session, turn, stream_id, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 600000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
 	local connection = self.sessions[session.id]
 	if connection == nil or connection.process == nil or not connection.process:is_running() then
 		return { unavailable = true, message = "The Antigravity ACP session is unavailable" }
@@ -1242,10 +1246,12 @@ function AntigravityHarness:start_turn(session, turn, stream_id, timeout_ms)
 	end
 
 	local stream = new_turn(connection, turn, stream_id, budget)
-	local prompt = { { type = "text", text = tostring(turn.input_text or "") } }
-	if values.is_table(turn.attachments) then
-		for i = 1, #turn.attachments do
-			local ok, block = pcall(attachment_block, turn.attachments[i])
+	local attachments = type(turn.attachments) == "table" and turn.attachments or nil
+	local prompt = table.create(1 + (attachments ~= nil and #attachments or 0))
+	prompt[1] = { type = "text", text = tostring(turn.input_text or "") }
+	if attachments ~= nil then
+		for i = 1, #attachments do
+			local ok, block = pcall(attachment_block, attachments[i])
 			if not ok then
 				stream.attached = true
 				stream:finish({
@@ -1335,8 +1341,7 @@ function AntigravityHarness:stop_session(session, timeout_ms)
 	local connection = self.sessions[session.id]
 	self.sessions[session.id] = nil
 	if connection ~= nil then
-		local task = self:close_connection(connection, budget)
-		if task ~= nil and not task.wait(budget) then
+		if not self:close_connection(connection, budget) and not connection:wait_close(budget) then
 			bcn.log.warning("Antigravity session %s cleanup continues in the background", tostring(session.id))
 		end
 		session = connection.session
@@ -1352,36 +1357,38 @@ function AntigravityHarness:read_quota(timeout_ms)
 	return quota.read_account_quota(self.input.workspace, timeout_ms or self.startup_timeout_ms)
 end
 
-function AntigravityHarness:aclose()
+function AntigravityHarness:close()
 	if self.stopping then
 		return
 	end
 	self.stopping = true
 	local deadline = bcn.monotonic_ms() + self.shutdown_timeout_ms
-	for _, connection in pairs(self.sessions) do
+	local sessions = self.sessions
+	self.sessions = {}
+	for _, connection in pairs(sessions) do
 		local remaining = math.max(0, deadline - bcn.monotonic_ms())
 		self:close_connection(connection, remaining)
 	end
-	self.sessions = {}
 	self:prune_closing()
-	if #self.closing == 0 then
+	local closing = self.closing
+	self.closing = {}
+	if #closing == 0 then
 		return
 	end
-	for i = 1, #self.closing do
-		local task = self.closing[i]
+	for i = 1, #closing do
+		local conn = closing[i]
 		local remaining = deadline - bcn.monotonic_ms()
-		if remaining <= 0 or not task.wait(remaining) then
+		if remaining <= 0 or not conn:wait_close(remaining) then
 			bcn.log.warning("Forcing Antigravity cleanup at the node shutdown deadline")
-			for j = 1, #self.closing do
-				self.closing[j].force()
+			for j = 1, #closing do
+				closing[j]:force_close()
 			end
-			for j = 1, #self.closing do
-				self.closing[j].wait(500)
+			for j = 1, #closing do
+				closing[j]:wait_close(FORCE_CLOSE_WAIT_MS)
 			end
 			break
 		end
 	end
-	self.closing = {}
 end
 
 return runtime_mod
