@@ -54,10 +54,10 @@ local function inbox_entries(conversation_id)
 	if not ok or type(entries) ~= "table" then
 		return nil, nil
 	end
-	local names = {}
+	local names = table.create(math.min(#entries, MAX_MESSAGE_FILES + 1), 0)
 	for i = 1, #entries do
 		local name = entries[i]
-		if type(name) == "string" and values.ends_with(name, ".json") and name ~= "read.json" then
+		if values.ends_with(name, ".json") and name ~= "read.json" then
 			names[#names + 1] = name
 		end
 	end
@@ -118,10 +118,10 @@ function state.has_active_subagent(session_id, tool_call_set)
 	if not ok or type(entries) ~= "table" then
 		return false
 	end
-	local child_ids = {}
+	local child_ids = table.create(math.min(#entries, MAX_DETACHED_CHILDREN + 1), 0)
 	for i = 1, #entries do
 		local name = entries[i]
-		if type(name) == "string" and values.ends_with(name, ".json") then
+		if values.ends_with(name, ".json") then
 			local cid = valid_session_id(name:sub(1, #name - 5))
 			if cid ~= nil then
 				child_ids[#child_ids + 1] = cid
@@ -221,6 +221,47 @@ local function has_unread_high_priority_message(session_id)
 	return false
 end
 
+local TAIL_WINDOW <const> = 4096
+
+local function extract_last_line(chunk, size, cap)
+	local n = #chunk
+	if n == 0 then
+		return nil, size <= cap
+	end
+	local win = n > TAIL_WINDOW and (n - TAIL_WINDOW + 1) or 1
+	local _, end_pos = chunk:find("^.*[^\r\n]", win)
+	if end_pos == nil then
+		if win == 1 then
+			return nil, size <= cap
+		end
+		_, end_pos = chunk:find("^.*[^\r\n]")
+		if end_pos == nil then
+			return nil, size <= cap
+		end
+	end
+	local nl
+	if end_pos >= win then
+		local tail = (win == 1 and end_pos == n) and chunk or chunk:sub(win, end_pos)
+		local _, rel_nl = tail:find("^.*\n")
+		if rel_nl ~= nil then
+			return tail:sub(rel_nl + 1), true
+		end
+		if win > 1 then
+			local _, head_nl = chunk:sub(1, win - 1):find("^.*\n")
+			nl = head_nl
+		end
+	else
+		local _, head_nl = chunk:sub(1, end_pos):find("^.*\n")
+		nl = head_nl
+	end
+	if nl ~= nil or size <= cap then
+		local line = nl ~= nil and chunk:sub(nl + 1, end_pos)
+			or (end_pos == n and chunk or chunk:sub(1, end_pos))
+		return line, true
+	end
+	return nil, false
+end
+
 local function read_last_transcript_step(session_id)
 	local path = PROFILE_ROOT .. "/brain/" .. session_id .. "/.system_generated/logs/transcript.jsonl"
 	local st_ok, st = pcall(fs.stat, path)
@@ -235,35 +276,16 @@ local function read_last_transcript_step(session_id)
 		if not ok or type(chunk) ~= "string" then
 			return nil
 		end
-		local end_pos = #chunk
-		while end_pos > 0 do
-			local b = chunk:byte(end_pos)
-			if b ~= 10 and b ~= 13 then
-				break
-			end
-			end_pos = end_pos - 1
-		end
-		if end_pos == 0 then
-			if size <= cap then
+		local line, done = extract_last_line(chunk, size, cap)
+		if done then
+			if line == nil then
 				return nil
 			end
-		else
-			local nl = nil
-			for pos = end_pos, 1, -1 do
-				if chunk:byte(pos) == 10 then
-					nl = pos
-					break
-				end
+			local dec_ok, parsed = pcall(bcn.json.decode, line)
+			if dec_ok and type(parsed) == "table" and not bcn.json.is_array(parsed) then
+				return parsed
 			end
-			if nl ~= nil or size <= cap then
-				local line = nl ~= nil and chunk:sub(nl + 1, end_pos)
-					or (end_pos == #chunk and chunk or chunk:sub(1, end_pos))
-				local dec_ok, parsed = pcall(bcn.json.decode, line)
-				if dec_ok and type(parsed) == "table" and not bcn.json.is_array(parsed) then
-					return parsed
-				end
-				return nil
-			end
+			return nil
 		end
 	end
 	return nil
