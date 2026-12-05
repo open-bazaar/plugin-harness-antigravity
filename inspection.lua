@@ -276,41 +276,83 @@ local function parse_models(listing)
 	return bcn.json.array(out)
 end
 
+local function run_step(workspace, args, deadline)
+	local rem <const> = deadline - bcn.monotonic_ms()
+	if rem <= 0 then
+		error(errors.timeout("Antigravity inspection timed out"), 0)
+	end
+	return run_cli(workspace, args, rem)
+end
+
+local function run_models(workspace, deadline)
+	return parse_models(run_step(workspace, MODELS_ARGS, deadline))
+end
+
+local function run_mcp(workspace, deadline)
+	return read_mcp_servers(run_step(workspace, MCP_LIST_ARGS, deadline))
+end
+
 function inspection.inspect(workspace, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_INSPECT_TIMEOUT_MS)
-	local deadline = bcn.monotonic_ms() + budget
-	local function remaining()
-		local rem = deadline - bcn.monotonic_ms()
-		if rem <= 0 then
-			error(errors.timeout("Antigravity inspection timed out"), 0)
-		end
-		return rem
+	local budget <const> = values.clamp_timeout_ms(timeout_ms, DEFAULT_INSPECT_TIMEOUT_MS)
+	local deadline <const> = bcn.monotonic_ms() + budget
+
+	local ok_ver, version = pcall(run_step, workspace, VERSION_ARGS, deadline)
+	if not ok_ver then
+		return {
+			available = false,
+			version = nil,
+			models = bcn.json.array({}),
+			skills = bcn.json.array({}),
+			mcp_servers = bcn.json.array({}),
+			error = errors.message(version),
+		}
 	end
 
-	local version = nil
-	local ok, result = pcall(function()
-		version = run_cli(workspace, VERSION_ARGS, remaining())
-		local listing = run_cli(workspace, MODELS_ARGS, remaining())
-		local configured = run_cli(workspace, MCP_LIST_ARGS, remaining())
-		return {
-			available = true,
-			version = version,
-			models = parse_models(listing),
-			skills = discover_skills(workspace),
-			mcp_servers = read_mcp_servers(configured),
-			error = nil,
-		}
-	end)
-	if ok then
-		return result
+	local skills <const> = discover_skills(workspace)
+
+	local pending = 2
+	local waiter = nil
+	local models_ok, models_res
+	local mcp_ok, mcp_res
+
+	local function on_done()
+		pending = pending - 1
+		if pending == 0 and waiter ~= nil then
+			local co <const> = waiter
+			waiter = nil
+			bcn.wakeup(co)
+		end
 	end
+
+	bcn.fork(function()
+		models_ok, models_res = pcall(run_models, workspace, deadline)
+		on_done()
+	end)
+	bcn.fork(function()
+		mcp_ok, mcp_res = pcall(run_mcp, workspace, deadline)
+		on_done()
+	end)
+	while pending > 0 do
+		waiter = coroutine.running()
+		bcn.wait(waiter)
+	end
+
+	local err_msg = nil
+	if not models_ok and not mcp_ok then
+		err_msg = errors.message(models_res) .. "; " .. errors.message(mcp_res)
+	elseif not models_ok then
+		err_msg = errors.message(models_res)
+	elseif not mcp_ok then
+		err_msg = errors.message(mcp_res)
+	end
+
 	return {
-		available = version ~= nil,
+		available = true,
 		version = version,
-		models = bcn.json.array({}),
-		skills = bcn.json.array({}),
-		mcp_servers = bcn.json.array({}),
-		error = errors.message(result),
+		models = models_ok and models_res or bcn.json.array({}),
+		skills = skills,
+		mcp_servers = mcp_ok and mcp_res or bcn.json.array({}),
+		error = err_msg,
 	}
 end
 
