@@ -32,9 +32,13 @@ function Source:set_turn_id(turn_id)
 end
 
 function Source:packet(data, direction)
+	self.sequence = self.sequence + 1
+	-- every packet would be one event; when nobody follows them, build none
+	if not bcn.events.subscribed(EVENT_NAMES[direction]) then
+		return
+	end
 	local timestamp = bcn.now()
 	local observed = bcn.monotonic_ns()
-	self.sequence = self.sequence + 1
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = self.sequence
@@ -42,11 +46,14 @@ function Source:packet(data, direction)
 	payload.data = data
 	payload.occurred_at_ms = timestamp
 	payload.monotonic_ns = observed
-	bcn.audit.publish(EVENT_NAMES[direction], self.context, payload, timestamp)
+	bcn.events.publish(EVENT_NAMES[direction], self.context, payload, timestamp)
 	payload.data = nil
 end
 
 function Source:stderr(data)
+	if not bcn.events.subscribed("harness.source.stderr") then
+		return
+	end
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = nil
@@ -54,7 +61,7 @@ function Source:stderr(data)
 	payload.data = data
 	payload.occurred_at_ms = nil
 	payload.monotonic_ns = nil
-	bcn.audit.publish("harness.source.stderr", self.context, payload)
+	bcn.events.publish("harness.source.stderr", self.context, payload)
 	payload.data = nil
 end
 
@@ -63,7 +70,7 @@ function Source:close(returncode)
 		return
 	end
 	self.closed_emitted = true
-	bcn.audit.publish("harness.source.closed", self.context, {
+	bcn.events.publish("harness.source.closed", self.context, {
 		provider = "antigravity",
 		source_id = self.id,
 		sequence = self.sequence,
