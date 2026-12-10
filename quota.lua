@@ -1,4 +1,4 @@
--- Read Antigravity account quota via non-interactive `agy -p /usage --output-format json`.
+-- Read Antigravity account quota via non-interactive `agy usage --json`.
 local bcn = require "bcn"
 local process = require "bcn.process"
 local values = require "values"
@@ -10,7 +10,7 @@ local MS_PER_MINUTE <const> = 60000
 local MINUTES_PER_DAY <const> = 24 * 60
 local MINUTES_PER_WEEK <const> = 7 * MINUTES_PER_DAY
 local DEFAULT_QUOTA_TIMEOUT_MS <const> = 60000
-local QUOTA_ARGS = { "-p", "/usage", "--output-format", "json" }
+local QUOTA_ARGS <const> = { "usage", "--json" }
 local WINDOW_UNITS = {
 	m = 1,
 	h = 60,
