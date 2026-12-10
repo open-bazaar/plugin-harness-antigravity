@@ -1,5 +1,5 @@
 name = "antigravity"
-version = "0.5.0-alpha.3"
+version = "0.5.0-alpha.4"
 kind = "harness"
 main = "main.lua"
 description = "Antigravity CLI (ACP) as an agent's harness."
